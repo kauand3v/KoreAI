@@ -1,5 +1,10 @@
 # KoreAI
 
+<p align="center">
+  <img src="./koreai-banner.webp" alt="KoreAI Banner" width="100%" />
+</p>
+
+
 **A multi-agent orchestration platform for LLM-powered applications. Plan tasks, coordinate specialized agents, manage memory, connect tools, and execute code in isolated environments through a unified API.**
 
 ![Python](https://img.shields.io/badge/Python-3.11+-3776AB?logo=python&logoColor=white)
