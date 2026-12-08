@@ -1,7 +1,7 @@
 # KoreAI
 
 <p align="center">
-  <img src="./koreai-banner.webp" alt="KoreAI Banner" width="100%" />
+  <img src="./KoreAI_%20Emblema.webp" alt="KoreAI Banner" width="100%" />
 </p>
 
 
