@@ -4,8 +4,11 @@
   <img src="./KoreAI_%20Emblema.webp" alt="KoreAI Banner" width="100%" />
 </p>
 
+**An Agentic AI Platform for building, orchestrating, and supervising intelligent agents that use knowledge, tools, and integrations to complete complex tasks.**
 
-**A multi-agent orchestration platform for LLM-powered applications. Plan tasks, coordinate specialized agents, manage memory, connect tools, and execute code in isolated environments through a unified API.**
+> Don't just chat with AI. Put AI to work.
+
+**Status: Pre-alpha | Active development**
 
 ![Python](https://img.shields.io/badge/Python-3.11+-3776AB?logo=python&logoColor=white)
 ![Node.js](https://img.shields.io/badge/Node.js-20+-339933?logo=nodedotjs&logoColor=white)
@@ -16,34 +19,129 @@
 
 ## Overview
 
-KoreAI is a modular orchestration platform designed to coordinate multiple AI agents, LLM providers, memory systems, and external tools through a unified interface.
+KoreAI is an agentic AI platform designed to transform artificial intelligence from a conversational interface into an execution system. It provides a modular orchestration layer between applications, users, AI models, knowledge sources, and external systems.
 
-Instead of relying on a single model call, KoreAI organizes complex requests into smaller tasks, assigns them to specialized agents, manages context, and combines their results into a structured response.
+Instead of relying on a single model call, KoreAI organizes complex requests into smaller tasks, assigns them to specialized agents, manages context, retrieves relevant knowledge, interacts with external tools, and combines their results into structured, verifiable responses.
 
-The platform is designed for developers building AI-powered applications that require more than simple prompt-and-response interactions.
+The platform is designed to support both simple requests handled by individual agents and complex workflows requiring multiple specialized agents working together. It is intended for businesses, developers, and teams that want to build and operate AI-powered workflows without being locked into a single model provider or application.
 
 ## The Problem
 
 A single LLM call is easy. Building a reliable application around LLMs is considerably harder.
 
-- **Complex tasks require coordination.** Requests involving research, analysis, code execution, and reporting often require several specialized steps.
-- **Context is fragile.** Conversation history, user facts, and private documents must be stored, retrieved, and isolated appropriately.
-- **Generated code is untrusted.** Agent-generated code must not be executed directly in the host environment.
-- **Provider dependency creates risk.** Applications tied to a single model provider are exposed to outages, pricing changes, and model limitations.
-- **Agent execution is difficult to observe.** Without structured logs, traces, and cost tracking, debugging and auditing become difficult.
+- **Complex objectives require coordination.** Requests involving research, analysis, code execution, and reporting often require multi-step planning, execution, and verification rather than a single model response.
+- **Fragmented knowledge.** Conversation history, user facts, business documents, databases, and external applications are distributed and must be stored, retrieved, isolated, and cited appropriately.
+- **Limited automation.** Traditional chat interfaces can provide recommendations but cannot independently execute authorized workflows.
+- **Generated code is untrusted.** Agent-generated code and actions must not be executed directly in the host environment and require security boundaries, explicit permissions, and validation.
+- **Provider dependency creates risk.** Applications tied to a single model provider become vulnerable to outages, pricing changes, and model limitations.
+- **Agent execution is difficult to observe.** Without structured logs, execution traces, and cost tracking, debugging and auditing AI workflows become difficult.
 
-## The Solution
+## The KoreAI Approach
 
-KoreAI introduces an orchestration layer between applications and LLM providers.
+KoreAI introduces an orchestration layer between users, AI models, knowledge sources, and external systems. Its goal is to coordinate the entire lifecycle of an AI task:
 
-Its architecture combines:
+1. Receive a user objective.
+2. Understand the request and determine its complexity.
+3. Create an execution plan.
+4. Select appropriate agents and tools.
+5. Retrieve relevant knowledge and context.
+6. Execute the required operations.
+7. Validate the results.
+8. Return the final output with execution context and supporting references.
 
-- **Multi-agent orchestration:** a planner decomposes requests into subtasks and dispatches them to specialized agents.
-- **Specialized agents:** researcher, coder, analyst, and creative agents can work independently or concurrently.
-- **Memory and RAG:** Redis manages short-term conversation state and user facts, while Qdrant provides vector-based document retrieval.
-- **Sandboxed execution:** generated code runs in an isolated environment with execution time and resource constraints.
-- **Tool registry:** Python functions, REST endpoints, and read-only SQL operations can be exposed to agents through structured tool definitions.
-- **Provider abstraction:** a unified interface supports multiple LLM providers, model routing, and fallback configuration.
+Simple requests can be handled by a single agent. More complex objectives can be delegated to multiple specialized agents. The system operates within configured permissions, execution limits, and human approval policies.
+
+## Core Platform Components
+
+### 1. Orchestration Engine
+
+The central execution layer responsible for coordinating AI workflows.
+
+- Intent and task analysis.
+- Task planning and decomposition.
+- Agent selection and dispatch.
+- Execution state management.
+- Result aggregation.
+- Workflow error handling.
+
+### 2. Specialized AI Agents
+
+KoreAI is designed to support specialized agents with different responsibilities. The orchestrator decides which capabilities are necessary for each request.
+
+| Agent | Responsibility |
+|---|---|
+| Planner | Breaks objectives into executable tasks. |
+| Researcher | Retrieves and investigates relevant information. |
+| Analyst | Analyzes data and identifies patterns. |
+| Developer / Coder | Assists with code-related tasks and development workflows. |
+| Creative | Produces written and creative outputs. |
+| Reviewer | Checks consistency, quality, and supporting evidence. |
+
+Custom agents and specialized agent configurations are part of the platform's intended extensibility.
+
+### 3. Knowledge and Memory
+
+A shared knowledge layer allows agents to work with relevant information across tasks.
+
+- Document ingestion and processing (initial support for PDF, additional formats planned).
+- Retrieval-Augmented Generation (RAG).
+- Vector search.
+- Conversation context.
+- Persistent knowledge.
+- Tenant-aware information retrieval.
+- Source references and document citations.
+
+### 4. Tools and Integrations
+
+KoreAI connects AI agents to external systems through controlled tools and integrations.
+
+- REST APIs.
+- Databases.
+- Slack.
+- CRM systems.
+- Document services.
+- Business applications.
+- Developer tools.
+
+A tool registry defines available actions, input schemas, permissions, and execution boundaries. External actions must respect configured authorization and approval requirements.
+
+### 5. Model and Provider Abstraction
+
+KoreAI avoids unnecessary dependency on a single LLM provider.
+
+- Model abstraction.
+- Provider-specific adapters.
+- Model selection and routing.
+- Fallback strategies.
+- Usage tracking.
+- Cost monitoring.
+
+Ollama and hosted model providers are potential execution backends.
+
+### 6. Security and Governance
+
+AI agents must operate within explicit boundaries. Security is a core architectural requirement, not an optional feature.
+
+- Tenant isolation.
+- Authentication and authorization.
+- Tool-level permissions.
+- Secret management.
+- Execution limits.
+- Human approval for sensitive actions.
+- Audit logs.
+- Sandboxed execution for untrusted code.
+
+### 7. Observability
+
+Every workflow should be understandable and inspectable.
+
+- Execution traces.
+- Agent activity.
+- Task status.
+- Errors and retries.
+- Model usage and token consumption.
+- Latency measurements.
+- Cost tracking.
 
 ## Architecture
 
@@ -132,6 +230,8 @@ flowchart TB
 7. The orchestration engine consolidates the results.
 8. The final response is returned through the gateway as JSON or a streamed response.
 
+> The diagram above reflects the current implementation. The target platform architecture additionally introduces a dedicated Control Center, Slack integration, an explicit Reviewer stage, and a consolidated FastAPI backend — see the roadmap and target structure below.
+
 ## Current Features
 
 > This section should contain only functionality merged into the `main` branch.
@@ -194,6 +294,24 @@ flowchart TB
 | Relational Database | PostgreSQL | Users, logs, and billing data |
 | Code Isolation | gVisor | Isolated code execution environment |
 | Infrastructure | Docker, Docker Compose | Reproducible deployment |
+
+> Technology choices will evolve as implementation and performance requirements become clearer. Planned additions include FastAPI, SQLite as an initial persistence layer, Ollama for local model execution, and an optional Go gateway.
+
+## Initial Use Case: Document Intelligence
+
+The first practical application used to validate the platform is intelligent document processing. One example is a public procurement document analyzer.
+
+A user uploads a procurement notice and asks KoreAI to:
+
+- Identify mandatory documentation.
+- Extract eligibility requirements.
+- Find submission deadlines.
+- Analyze financial and technical requirements.
+- Identify potential risks.
+- Generate a structured report.
+- Provide references to the original document pages.
+
+This initial use case provides a concrete environment for developing and testing orchestration, document retrieval, agent collaboration, and verification. It does not limit KoreAI to procurement or document analysis.
 
 ## Quick Start
 
@@ -340,37 +458,86 @@ docker compose -f infrastructure/docker-compose.dev.yml down -v
 
 ## Roadmap
 
-The following capabilities are planned and should not be considered implemented until merged and tested.
+KoreAI is being developed incrementally. The following capabilities are planned and should not be considered implemented until merged and tested.
 
-### Agent Capabilities
+### Phase 1 — Foundation
 
-- Browser agent for dynamic data extraction.
-- Reviewer agent for response validation.
-- Guardian agent for policy and security checks.
-- Graph RAG and relationship-aware retrieval.
-- Episodic memory for long-term contextual recall.
+- [ ] Consolidate repository architecture.
+- [ ] Establish Python packaging and backend structure.
+- [ ] Implement FastAPI application.
+- [ ] Implement model provider abstraction.
+- [ ] Establish automated testing and CI.
+- [ ] Create the initial Control Center.
 
-### Multimodal Capabilities
+### Phase 2 — Agent Runtime
 
-- Voice input and output.
-- Image and document understanding.
-- Multimodal agent workflows.
+- [ ] Implement the agent execution interface.
+- [ ] Implement task planning.
+- [ ] Implement the orchestration engine.
+- [ ] Implement single-agent execution.
+- [ ] Implement multi-agent task coordination.
+- [ ] Add execution state management.
+- [ ] Implement result verification.
+- [ ] Browser agent for dynamic data extraction.
+- [ ] Reviewer agent for response validation.
+- [ ] Guardian agent for policy and security checks.
 
-### Platform Expansion
+### Phase 3 — Knowledge and Memory
 
-- Marketplace for custom agents and tools.
-- Role-based access control (RBAC).
-- Tenant-level tool and agent permissions.
-- Third-party agent integrations.
+- [ ] Implement document ingestion.
+- [ ] Implement PDF text extraction.
+- [ ] Implement document chunking.
+- [ ] Integrate Qdrant.
+- [ ] Implement RAG retrieval.
+- [ ] Add document citations.
+- [ ] Implement conversation and task memory.
+- [ ] Add tenant-aware knowledge isolation.
+- [ ] Graph RAG and relationship-aware retrieval.
+- [ ] Episodic memory for long-term contextual recall.
 
-### Reliability and Observability
+### Phase 4 — Tools and Integrations
 
-- Expanded automated and end-to-end testing.
-- Execution traces and agent-level observability.
-- Token consumption and cost tracking.
-- Improved failure recovery and execution controls.
+- [ ] Implement a controlled tool registry.
+- [ ] Implement REST API tools.
+- [ ] Develop Slack integration.
+- [ ] Add external business application connectors.
+- [ ] Implement tool permissions and approval flows.
+- [ ] Marketplace for custom agents and tools.
+- [ ] Third-party agent integrations.
+
+### Phase 5 — Security and Observability
+
+- [ ] Implement authentication and authorization.
+- [ ] Implement tenant isolation.
+- [ ] Add secure secret management.
+- [ ] Add execution boundaries.
+- [ ] Implement audit logging.
+- [ ] Add execution traces and metrics.
+- [ ] Introduce isolated code execution where needed.
+- [ ] Role-based access control (RBAC).
+- [ ] Tenant-level tool and agent permissions.
+- [ ] Token consumption and cost tracking.
+- [ ] Expanded automated and end-to-end testing.
+- [ ] Improved failure recovery and execution controls.
+
+### Phase 6 — Enterprise Infrastructure
+
+- [ ] Expand provider routing.
+- [ ] Implement model fallback.
+- [ ] Introduce distributed caching.
+- [ ] Evaluate the Go gateway.
+- [ ] Improve scalability and reliability.
+- [ ] Prepare enterprise deployment workflows.
+
+### Phase 7 — Multimodal Capabilities
+
+- [ ] Voice input and output.
+- [ ] Image and document understanding.
+- [ ] Multimodal agent workflows.
 
 ## Project Structure
+
+The current repository organization:
 
 ```text
 KoreAI/
@@ -387,7 +554,61 @@ KoreAI/
 └── README.md
 ```
 
+The intended target organization, to be introduced progressively as existing experimental components are consolidated:
+
+```text
+KoreAI/
+├── backend/
+│   ├── app/
+│   │   ├── api/
+│   │   ├── core/
+│   │   ├── agents/
+│   │   ├── orchestration/
+│   │   ├── knowledge/
+│   │   ├── memory/
+│   │   ├── tools/
+│   │   ├── integrations/
+│   │   ├── security/
+│   │   └── observability/
+│   ├── tests/
+│   └── pyproject.toml
+│
+├── frontend/
+│   ├── src/
+│   │   ├── app/
+│   │   ├── components/
+│   │   ├── features/
+│   │   ├── hooks/
+│   │   └── lib/
+│   └── package.json
+│
+├── gateway/
+│   └── go/
+│
+├── integrations/
+│   └── slack/
+│
+├── infrastructure/
+│   ├── docker/
+│   └── compose/
+│
+├── docs/
+├── scripts/
+├── .github/
+│   └── workflows/
+│
+├── .gitignore
+├── LICENSE
+└── README.md
+```
+
 The internal structure may evolve as the project develops.
+
+## Development Status
+
+KoreAI is currently in pre-alpha development. The repository contains experimental implementations and architectural prototypes across Python, Go, and TypeScript. The target architecture described in this document is not yet fully implemented or integrated.
+
+The immediate engineering priority is to consolidate the existing codebase, establish a reliable core, and deliver a working end-to-end agent workflow. Features described as planned or targeted must not be interpreted as production-ready functionality.
 
 ## Security Considerations
 
@@ -401,8 +622,22 @@ Before using the platform with sensitive data or production workloads, validate:
 - Secret management and API authentication.
 - Input validation and protection against prompt injection.
 - Logging policies that avoid exposing credentials or private documents.
+- Human approval policies for sensitive operations.
+- Audit logging and execution boundaries.
 
 Sandbox time limits alone are not a complete security boundary. The isolation environment and its configuration must be independently validated.
+
+## Engineering Principles
+
+KoreAI is being developed around the following principles:
+
+1. **Execution over conversation:** AI should help complete objectives, not only generate responses.
+2. **Modular architecture:** Agents, models, tools, and interfaces should remain independently extensible.
+3. **Provider independence:** Avoid unnecessary coupling to a single LLM provider.
+4. **Security by design:** Agents must operate within explicit permissions and boundaries.
+5. **Human oversight:** Sensitive operations should support review and approval.
+6. **Observability:** AI execution should be inspectable, measurable, and auditable.
+7. **Practical engineering:** Prioritize reliable functionality over unnecessary architectural complexity.
 
 ## Contributing
 
