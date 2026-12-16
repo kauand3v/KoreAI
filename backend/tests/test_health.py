@@ -41,3 +41,12 @@ def test_request_log_escapes_control_characters(client, caplog):
     assert "\x1b" not in message
     assert "\n" not in message and "\r" not in message
     assert "\\x1b" in message
+
+
+def test_request_log_keeps_encoded_query_and_fragment_characters(client, caplog):
+    caplog.set_level("INFO", logger="koreai.http")
+
+    client.get("/a%3Fb%09c%23d")
+
+    [message] = [r.getMessage() for r in caplog.records if r.name == "koreai.http"]
+    assert "/a?b\\tc#d" in message
