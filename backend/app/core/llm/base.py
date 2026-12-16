@@ -8,7 +8,12 @@ from typing import Any
 
 import httpx
 
-from .errors import ProviderResponseError, ProviderUnavailableError, error_for_status
+from .errors import (
+    ProviderError,
+    ProviderResponseError,
+    ProviderUnavailableError,
+    error_for_status,
+)
 from .types import ChatRequest, ChatResponse
 
 
@@ -60,7 +65,7 @@ class HTTPProvider(LLMProvider):
             ) from exc
 
         if response.status_code >= 400:
-            raise error_for_status(self.name, response.status_code, response.text)
+            raise self._status_error(response.status_code, response.text)
 
         try:
             data = response.json()
@@ -69,6 +74,10 @@ class HTTPProvider(LLMProvider):
         if not isinstance(data, dict):
             raise ProviderResponseError(self.name, "response JSON is not an object")
         return data
+
+    def _status_error(self, status_code: int, body: str) -> ProviderError:
+        """The error for an HTTP error answer; adapters refine it for their API."""
+        return error_for_status(self.name, status_code, body)
 
     async def aclose(self) -> None:
         if self._owns_client:

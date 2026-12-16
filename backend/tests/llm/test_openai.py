@@ -105,3 +105,23 @@ def test_empty_choices(request_):
     )
     with pytest.raises(ProviderResponseError):
         asyncio.run(provider.chat(request_, "m"))
+
+
+@pytest.mark.parametrize("content", [None, "", "partial"])
+def test_content_withheld_by_the_filter_is_an_invalid_request(request_, content):
+    # Final for this request, like the other providers' refusals: no fallback,
+    # not counted by the circuit breaker.
+    body = {
+        "choices": [
+            {
+                "message": {"role": "assistant", "content": content},
+                "finish_reason": "content_filter",
+            }
+        ]
+    }
+    provider = OpenAIProvider(
+        "sk-test", client=mock_client(lambda r: httpx.Response(200, json=body))
+    )
+    with pytest.raises(InvalidRequestError, match="content_filter") as caught:
+        asyncio.run(provider.chat(request_, "m"))
+    assert not caught.value.retryable

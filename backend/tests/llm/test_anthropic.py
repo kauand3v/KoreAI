@@ -229,3 +229,25 @@ def test_a_request_with_only_system_messages_is_invalid():
     request = ChatRequest(messages=[Message(role="system", content="s")])
     with pytest.raises(InvalidRequestError):
         asyncio.run(provider(handler).chat(request, "m"))
+
+
+@pytest.mark.parametrize(
+    ("content", "details"),
+    [
+        ([], {"type": "refusal", "category": "cyber", "explanation": "declined"}),
+        # Partial text before the refusal is not an answer either.
+        ([{"type": "text", "text": "Hello.."}], {"type": "refusal", "category": None}),
+    ],
+)
+def test_a_refusal_is_an_invalid_request(request_, content, details):
+    # Final for this request: no fallback, and the circuit breaker does not
+    # count it (the same rule as Gemini's refusals).
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200, json=answer(content, stop_reason="refusal", stop_details=details)
+        )
+
+    with pytest.raises(InvalidRequestError, match="refused") as caught:
+        asyncio.run(provider(handler).chat(request_, "claude-test"))
+    assert not caught.value.retryable
+    assert str(details["category"]) in str(caught.value)

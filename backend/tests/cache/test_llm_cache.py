@@ -7,6 +7,7 @@ import pytest
 
 from app.core.cache import Cache, CacheBackend, CacheError, MemoryCache
 from app.core.llm import (
+    AllModelsFailedError,
     ChatRequest,
     ChatResponse,
     Embedder,
@@ -125,16 +126,28 @@ def test_any_difference_in_the_request_or_route_is_a_different_entry():
             tool_calls=[ToolCall(id="c", name="crm__find", arguments={})],
         ),
         ChatResponse(content="cut sho", provider="ollama", model="m", finish_reason="length"),
-        ChatResponse(content="   ", provider="ollama", model="m"),
     ],
 )
-def test_tool_calls_truncated_and_empty_answers_are_not_cached(response):
+def test_tool_calls_and_truncated_answers_are_not_cached(response):
     provider = Counting(response)
     router = router_with(provider, memory_cache())
 
     async def scenario():
         await router.chat(ask())
         await router.chat(ask())
+
+    asyncio.run(scenario())
+    assert provider.calls == 2
+
+
+def test_an_empty_answer_fails_and_is_not_cached():
+    provider = Counting(ChatResponse(content="   ", provider="ollama", model="m"))
+    router = router_with(provider, memory_cache())
+
+    async def scenario():
+        for _ in range(2):
+            with pytest.raises(AllModelsFailedError, match="empty answer"):
+                await router.chat(ask())
 
     asyncio.run(scenario())
     assert provider.calls == 2

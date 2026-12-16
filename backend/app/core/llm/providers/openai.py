@@ -13,7 +13,7 @@ import httpx
 
 from ..base import HTTPProvider
 from ..embeddings import EmbeddingProvider, EmbeddingResponse, check_vectors
-from ..errors import ConfigurationError, ProviderResponseError
+from ..errors import ConfigurationError, InvalidRequestError, ProviderResponseError
 from ..types import ChatRequest, ChatResponse, Message, ToolCall, Usage
 
 DEFAULT_OPENAI_URL = "https://api.openai.com/v1"
@@ -61,6 +61,10 @@ class OpenAIProvider(HTTPProvider, EmbeddingProvider):
             content = message["content"]
         except (KeyError, IndexError, TypeError) as exc:
             raise ProviderResponseError(self.name, "response has no choices[0].message") from exc
+        if choice.get("finish_reason") == "content_filter":
+            # Content withheld by the provider's filter: final for this
+            # request, like the other providers' refusals.
+            raise InvalidRequestError(self.name, "answer withheld (finish reason content_filter)")
         tool_calls = self._tool_calls(message)
         # The content is null when the model only calls tools.
         if content is None and tool_calls:

@@ -71,8 +71,10 @@ services:
     # plus SHUTDOWN_GRACE_SECONDS (20 s) for runs and document ingestion.
     stop_grace_period: 40s
     depends_on:
+      # Only a cache: started first, but its health never keeps the backend
+      # from (re)starting; /ready then reports the cache as failing.
       redis:
-        condition: service_healthy
+        condition: service_started
       qdrant:
         condition: service_started
         required: false

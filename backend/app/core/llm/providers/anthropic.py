@@ -78,6 +78,14 @@ class AnthropicProvider(HTTPProvider):
 
         data = await self._post_json("/messages", payload)
 
+        if data.get("stop_reason") == "refusal":
+            # Declined for its content (any text is partial, not an answer):
+            # the request's problem, so not retried with another model nor
+            # counted by the circuit breaker, as for Gemini's refusals.
+            details = data.get("stop_details")
+            category = details.get("category") if isinstance(details, dict) else None
+            raise InvalidRequestError(self.name, f"request refused (category {category})")
+
         blocks = data.get("content")
         if not isinstance(blocks, list):
             raise ProviderResponseError(self.name, "response has no content list")

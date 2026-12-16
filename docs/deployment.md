@@ -59,12 +59,14 @@ cp production.env.example production.env      # then edit it
 export KOREAI_SECRETS_DIR=/etc/koreai/secrets
 export KOREAI_VERSION=0.6.0
 docker compose -f docker-compose.prod.yml up -d --wait
-# With document knowledge (Qdrant): KNOWLEDGE_ENABLED=true and
-# QDRANT_API_KEY_FILE in production.env, then add --profile knowledge.
+# With document knowledge (Qdrant): KNOWLEDGE_ENABLED=true, QDRANT_API_KEY_FILE
+# and EMBEDDING_MODEL (e.g. openai/text-embedding-3-small; the default needs an
+# Ollama server, which this stack does not run) in production.env, then add
+# --profile knowledge.
 ```
 
-`--wait` returns once the backend answers `GET /ready` (database and cache
-reachable). Then create the first admin key and keep it somewhere safe:
+`--wait` returns once every service is up and healthy: Redis answers with its
+password and the backend answers `GET /ready`. Then create the first admin key and keep it somewhere safe:
 
 ```bash
 docker compose -f docker-compose.prod.yml exec backend \
@@ -92,7 +94,9 @@ which Compose reads by itself), so every later command uses the same values.
 
 `/ready` lists each check as `ok` or `error` and never includes error details.
 A failing cache or Qdrant does not stop the backend: a cache failure counts as
-a miss, and document search reports its own errors.
+a miss, and document search reports its own errors. Compose starts the backend
+once Redis has started, without waiting for it to be healthy, so a Redis outage
+never keeps the backend from starting or restarting.
 
 ## Upgrading
 
@@ -136,7 +140,8 @@ docker compose -f docker-compose.prod.yml cp \
 ```
 
 The command refuses to overwrite an existing file, and a failed backup leaves
-no file behind (the copy is checked under a temporary name first). Copy backups off the server
+no file behind (the copy is checked under a temporary name first). The file is
+readable by its owner only (mode 600), also once copied out. Copy backups off the server
 and delete old ones from `/data/backups`; they contain API key hashes, audit
 data and conversations, so store them as you store the database.
 
@@ -148,11 +153,15 @@ documents again; to keep them, use Qdrant's snapshot API with its API key.
 
 ```bash
 docker compose -f docker-compose.prod.yml stop backend
-docker compose -f docker-compose.prod.yml run --rm --no-deps \
+docker compose -f docker-compose.prod.yml run --rm --no-deps --user root \
   -v "$PWD/koreai-2026-12-01.db:/restore/koreai.db:ro" backend \
-  sh -c 'cp /restore/koreai.db /data/koreai.db && rm -f /data/koreai.db-wal /data/koreai.db-shm'
+  sh -c 'cp /restore/koreai.db /data/koreai.db && chown 10001:10001 /data/koreai.db && rm -f /data/koreai.db-wal /data/koreai.db-shm'
 docker compose -f docker-compose.prod.yml up -d --wait
 ```
+
+The copy is root's step: the backup you copied out is yours and private (mode
+600), so the backend's user (uid 10001) could not read it, and the restored
+database is then given back to that user.
 
 Runs that were active in the backup are marked failed ("interrupted") at
 start, like after any restart.

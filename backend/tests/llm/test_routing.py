@@ -21,7 +21,10 @@ from app.core.llm import (
     ModelRef,
     ModelRouter,
     ProviderRegistry,
+    ProviderResponseError,
     ProviderUnavailableError,
+    ToolCall,
+    Usage,
     build_registry,
     build_router,
     is_transient,
@@ -313,6 +316,70 @@ def test_rejected_credentials_open_the_breaker(request_):
     asyncio.run(router.chat(request_))
     asyncio.run(router.chat(request_))
     assert locked.calls == ["m"]
+
+
+class Empty(LLMProvider):
+    """Answers with ``content`` and no tool call, billing a few tokens."""
+
+    def __init__(self, name: str, content: str = "", calls: list[ToolCall] | None = None):
+        self.name = name
+        self.content = content
+        self.tool_calls = calls or []
+
+    async def chat(self, request: ChatRequest, model: str) -> ChatResponse:
+        return ChatResponse(
+            content=self.content,
+            tool_calls=self.tool_calls,
+            provider=self.name,
+            model=model,
+            usage=Usage(prompt_tokens=7, completion_tokens=3),
+            finish_reason="stop",
+        )
+
+
+class Meter:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, str, int, int]] = []
+
+    def record(self, kind, provider, model, *, prompt_tokens=0, completion_tokens=0):
+        self.calls.append((provider, model, prompt_tokens, completion_tokens))
+        return None
+
+
+@pytest.mark.parametrize("content", ["", "  \n"])
+def test_an_empty_answer_falls_back_and_counts_against_the_model(request_, content):
+    meter = Meter()
+    router = ModelRouter(
+        ProviderRegistry([Empty("openai", content), FakeProvider("ollama")]),
+        "openai/m",
+        ["ollama/m"],
+        breakers=CircuitBreakers(1, 60, clock=Clock()),
+        usage=meter,
+    )
+    assert asyncio.run(router.chat(request_)).content == "ollama:m"
+    assert router.breakers.state(ref("openai/m")) is CircuitState.OPEN
+    # The empty answer was billed: its tokens are recorded with the answer's.
+    assert meter.calls[0] == ("openai", "m", 7, 3)
+
+
+def test_when_every_model_answers_empty_the_call_fails(request_):
+    router = ModelRouter(
+        ProviderRegistry([Empty("openai"), Empty("ollama")]), "openai/m", ["ollama/m"]
+    )
+    with pytest.raises(AllModelsFailedError) as caught:
+        asyncio.run(router.chat(request_))
+    assert [type(e) for _, e in caught.value.errors] == [ProviderResponseError] * 2
+    assert "empty answer from openai/m (finish reason stop)" in str(caught.value)
+
+
+def test_an_answer_with_only_tool_calls_is_not_empty(request_):
+    call = ToolCall(id="c1", name="crm__find", arguments={"q": "x"})
+    router = ModelRouter(
+        ProviderRegistry([Empty("openai", calls=[call]), FakeProvider("ollama")]),
+        "openai/m",
+        ["ollama/m"],
+    )
+    assert asyncio.run(router.chat(request_)).tool_calls == [call]
 
 
 def test_a_cancelled_probe_does_not_block_the_model(request_):

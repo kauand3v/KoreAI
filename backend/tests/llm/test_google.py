@@ -12,6 +12,8 @@ from app.core.llm import (
     GoogleProvider,
     InvalidRequestError,
     Message,
+    ModelRouter,
+    ProviderRegistry,
     ProviderResponseError,
     ProviderUnavailableError,
     RateLimitError,
@@ -20,7 +22,7 @@ from app.core.llm import (
 )
 from app.core.llm.providers.google import FOREIGN_CALL_SIGNATURE
 
-from .conftest import json_body, mock_client
+from .conftest import FakeProvider, json_body, mock_client
 
 SCHEMA = {
     "type": "object",
@@ -231,6 +233,57 @@ def test_http_errors_map_to_provider_errors(status, error):
         asyncio.run(provider(handler).chat(ask(), "m"))
 
 
+def test_an_invalid_api_key_is_an_authentication_error_despite_http_400():
+    # The body Google documents for a bad key: HTTP 400, not 401. Another
+    # provider's model can still answer, so the router must fall back.
+    body = {
+        "error": {
+            "code": 400,
+            "message": "API key not valid. Please pass a valid API key.",
+            "status": "INVALID_ARGUMENT",
+            "details": [
+                {
+                    "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                    "reason": "API_KEY_INVALID",
+                    "domain": "googleapis.com",
+                    "metadata": {"service": "generativelanguage.googleapis.com"},
+                },
+                {
+                    "@type": "type.googleapis.com/google.rpc.LocalizedMessage",
+                    "locale": "en-US",
+                    "message": "API key not valid. Please pass a valid API key.",
+                },
+            ],
+        }
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(400, json=body)
+
+    with pytest.raises(AuthenticationError, match="HTTP 400") as caught:
+        asyncio.run(provider(handler).chat(ask(), "m"))
+    assert caught.value.retryable
+    assert caught.value.status_code == 400
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"error": {"code": 400, "status": "INVALID_ARGUMENT", "details": [{"reason": "OTHER"}]}},
+        {"error": {"code": 400, "message": "API_KEY_INVALID mentioned only in text"}},
+        {"error": "API_KEY_INVALID"},
+        ["API_KEY_INVALID"],
+    ],
+)
+def test_other_http_400_answers_stay_invalid_requests(body):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(400, json=body)
+
+    with pytest.raises(InvalidRequestError) as caught:
+        asyncio.run(provider(handler).chat(ask(), "m"))
+    assert not caught.value.retryable
+
+
 def test_a_blocked_prompt_is_refused_as_an_invalid_request():
     # A refusal of this prompt says nothing about the model's health: no
     # fallback, and the circuit breaker does not count it.
@@ -259,14 +312,29 @@ def test_an_empty_answer_refused_for_its_content_is_an_invalid_request(finish):
         asyncio.run(provider(handler).chat(ask(), "m"))
 
 
-@pytest.mark.parametrize("finish", ["MAX_TOKENS", "OTHER", "MALFORMED_FUNCTION_CALL"])
-def test_an_empty_answer_stopped_for_another_reason_is_a_response_error(finish):
+@pytest.mark.parametrize("finish", ["STOP", None, "MAX_TOKENS", "OTHER", "MALFORMED_FUNCTION_CALL"])
+def test_an_empty_answer_stopped_for_another_reason_is_returned_for_the_router(finish):
+    # Not a refusal: the adapter returns it as is, and the router counts it as
+    # the model failing (see the next test).
     def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json=answer([], finish=finish))
+        return httpx.Response(200, json=answer([{"thought": True, "text": "hmm"}], finish=finish))
 
-    with pytest.raises(ProviderResponseError, match=finish) as caught:
-        asyncio.run(provider(handler).chat(ask(), "m"))
-    assert caught.value.retryable
+    response = asyncio.run(provider(handler).chat(ask(), "m"))
+    assert response.content == "" and response.tool_calls == []
+    assert response.finish_reason == finish
+    assert response.usage.completion_tokens == 6
+
+
+def test_an_empty_gemini_answer_falls_back_to_the_next_model():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=answer([], finish="STOP"))
+
+    backup = FakeProvider("openai")
+    router = ModelRouter(
+        ProviderRegistry([provider(handler), backup]), "google/m", ["openai/backup"]
+    )
+    response = asyncio.run(router.chat(ask()))
+    assert response.content == "openai:backup"
 
 
 @pytest.mark.parametrize(

@@ -17,6 +17,7 @@ from .errors import (
     AllModelsFailedError,
     ConfigurationError,
     ProviderError,
+    ProviderResponseError,
     ProviderUnavailableError,
 )
 from .types import ChatRequest, ChatResponse, ModelRef, Usage
@@ -219,6 +220,17 @@ class ModelRouter:
                 started = time.perf_counter()
                 try:
                     response = await provider.chat(request, ref.model)
+                    if not response.tool_calls and not response.content.strip():
+                        # No text and no tool call: this model failed the
+                        # request (refusals are raised by the adapters). Its
+                        # tokens are still billed, then the next model is tried.
+                        self._record_usage(
+                            ref, response.usage.prompt_tokens, response.usage.completion_tokens
+                        )
+                        raise ProviderResponseError(
+                            ref.provider,
+                            f"empty answer from {ref} (finish reason {response.finish_reason})",
+                        )
                 except ProviderError as exc:
                     elapsed = time.perf_counter() - started
                     attempt_span.fail(str(exc))

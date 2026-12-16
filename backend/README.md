@@ -140,8 +140,11 @@ Secrets (`RUNS_API_KEY`, `METRICS_TOKEN`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`,
   with `GOOGLE_API_KEY`).
 - `ModelRouter` picks the model asked for, or the route's chain, or
   `DEFAULT_MODEL`, then tries each fallback in order. Outages, timeouts, 5xx,
-  429 and auth errors move to the next model; an invalid request (other 4xx)
-  is raised without fallback. A model whose provider is not configured is
+  429, auth errors (including Gemini's HTTP 400 for an invalid API key) and an
+  answer with neither text nor tool call move to the next model; an invalid
+  request (other 4xx) and a refusal for the request's content (Gemini's safety
+  finish reasons and blocked prompts, Anthropic's `refusal` stop reason,
+  OpenAI's `content_filter`) are raised without fallback. A model whose provider is not configured is
   refused at startup. Routes, circuit breakers and the answer cache are
   described under [Enterprise infrastructure](#enterprise-infrastructure-phase-6).
 - Each call logs model, latency and token counts. `ChatResponse.usage` carries
@@ -849,11 +852,11 @@ a model whose provider is not configured, stops it at startup.
 
 Every model has a circuit breaker (`app/core/llm/circuit.py`). After
 `LLM_CIRCUIT_FAILURES` consecutive failures that would move to the next model
-(outages, timeouts, 5xx, 429, auth errors) its circuit opens: calls skip it for
+(outages, timeouts, 5xx, 429, auth errors, empty answers) its circuit opens: calls skip it for
 `LLM_CIRCUIT_COOLDOWN_SECONDS` and go straight to the next model in their
 chain. Then one call at a time may test it (half open): a success closes the
-circuit, a failure opens it again. Invalid requests and cancelled calls do not
-count. When every model of a chain is open or fails, the call fails with
+circuit, a failure opens it again. Invalid requests, refusals and cancelled
+calls do not count. When every model of a chain is open or fails, the call fails with
 `AllModelsFailedError`, as before. Changes are logged
 (`llm circuit open model=...`), skipped models are listed in the `skipped`
 attribute of the next `llm.chat` span of the run trace, and `/metrics` has `koreai_llm_circuit_state` and

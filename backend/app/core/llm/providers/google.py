@@ -17,13 +17,20 @@ Embeddings are not implemented for this provider.
 
 from __future__ import annotations
 
+import json
 from typing import Any
 from urllib.parse import quote
 
 import httpx
 
 from ..base import HTTPProvider
-from ..errors import ConfigurationError, InvalidRequestError, ProviderResponseError
+from ..errors import (
+    AuthenticationError,
+    ConfigurationError,
+    InvalidRequestError,
+    ProviderError,
+    ProviderResponseError,
+)
 from ..types import ChatRequest, ChatResponse, Message, ToolCall, Usage
 
 DEFAULT_GOOGLE_URL = "https://generativelanguage.googleapis.com/v1beta"
@@ -65,6 +72,16 @@ class GoogleProvider(HTTPProvider):
         super().__init__(
             base_url, headers={"x-goog-api-key": api_key}, timeout=timeout, client=client
         )
+
+    def _status_error(self, status_code: int, body: str) -> ProviderError:
+        # Gemini rejects an invalid API key with HTTP 400 (INVALID_ARGUMENT,
+        # reason API_KEY_INVALID), not 401: a credential problem of this
+        # provider, so the router falls back and the circuit breaker counts it.
+        if status_code == 400 and "API_KEY_INVALID" in _error_reasons(body):
+            return AuthenticationError(
+                self.name, f"HTTP {status_code}: {body[:500]}", status_code=status_code
+            )
+        return super()._status_error(status_code, body)
 
     async def chat(self, request: ChatRequest, model: str) -> ChatResponse:
         system, contents = _wire_contents(request.messages)
@@ -138,9 +155,10 @@ class GoogleProvider(HTTPProvider):
             elif isinstance(part.get("text"), str):
                 texts.append(part["text"])
         finish = candidate.get("finishReason")
-        if not texts and not calls and finish not in (None, "STOP"):
-            error = InvalidRequestError if finish in REFUSAL_REASONS else ProviderResponseError
-            raise error(self.name, f"no answer (finish reason {finish})")
+        if not texts and not calls and finish in REFUSAL_REASONS:
+            raise InvalidRequestError(self.name, f"no answer (finish reason {finish})")
+        # Any other empty answer is returned as is: the router counts it as
+        # this model failing and tries the next one.
 
         usage = data.get("usageMetadata") or {}
         return ChatResponse(
@@ -156,6 +174,22 @@ class GoogleProvider(HTTPProvider):
             ),
             finish_reason=candidate.get("finishReason"),
         )
+
+
+def _error_reasons(body: str) -> set[str]:
+    """The ``ErrorInfo`` reasons of a Google API error body (none if it is not one)."""
+    try:
+        error = json.loads(body).get("error")
+        details = error.get("details") if isinstance(error, dict) else None
+    except (ValueError, AttributeError):
+        return set()
+    if not isinstance(details, list):
+        return set()
+    return {
+        detail["reason"]
+        for detail in details
+        if isinstance(detail, dict) and isinstance(detail.get("reason"), str)
+    }
 
 
 def _wire_contents(messages: list[Message]) -> tuple[str, list[dict[str, Any]]]:
