@@ -18,6 +18,7 @@ dependencies = [
     "pydantic>=2.7",
     "pydantic-settings>=2.4",
     "pypdf>=7.1.1",  # parses untrusted PDFs: keep above the latest DoS fixes
+    "redis>=5.0",  # distributed cache (CACHE_BACKEND=redis)
     "uvicorn[standard]>=0.30",
 ]
 
@@ -35,7 +36,7 @@ packages = ["app"]
 testpaths = ["tests"]
 addopts = "-ra"
 markers = [
-    "integration: needs a running Qdrant at QDRANT_TEST_URL; skipped when it is not set",
+    "integration: needs a running Qdrant at QDRANT_TEST_URL or Redis at REDIS_TEST_URL; skipped when not set",
 ]
 
 [tool.ruff]

@@ -147,5 +147,8 @@ class InMemoryVectorStore:
         ]:
             del self.records[key]
 
+    async def ping(self) -> None:
+        return None
+
     async def aclose(self) -> None:
         return None

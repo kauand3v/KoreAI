@@ -10,7 +10,13 @@ from __future__ import annotations
 import logging
 from collections.abc import Sequence
 
-from app.agents import ChatClient, HistoryMessage, StructuredOutputError, parse_json_object
+from app.agents import (
+    ChatClient,
+    HistoryMessage,
+    StructuredOutputError,
+    forget_answer,
+    parse_json_object,
+)
 from app.agents.llm_agent import render_history
 from app.core.llm import ChatRequest, LLMError, Message, ModelRef, Usage
 
@@ -105,7 +111,7 @@ class Planner:
             try:
                 response = await self._client.chat(request, self._model)
             except LLMError as exc:
-                raise PlanningError(f"LLM call failed: {exc}", usage) from exc
+                raise PlanningError(f"LLM call failed: {exc}", usage + exc.usage) from exc
             usage = Usage(
                 prompt_tokens=usage.prompt_tokens + response.usage.prompt_tokens,
                 completion_tokens=usage.completion_tokens + response.usage.completion_tokens,
@@ -114,6 +120,7 @@ class Planner:
                 plan = parse_json_object(response.content, Plan)
                 plan.validate_for(names, max_tasks=max_tasks)
             except (StructuredOutputError, PlanValidationError) as exc:
+                await forget_answer(self._client, request, self._model)
                 last_error = str(exc)
                 logger.warning("invalid plan attempt=%d error=%s", attempt, last_error)
                 messages = [

@@ -1,6 +1,6 @@
 # KoreAI backend
 
-FastAPI application and Python core for KoreAI (pre-alpha: Phase 1 — Foundation, Phase 2 — Agent Runtime, Phase 3 — Knowledge and Memory, Phase 4 — Tools and Integrations and Phase 5 — Security and Observability).
+FastAPI application and Python core for KoreAI (pre-alpha: Phase 1 — Foundation, Phase 2 — Agent Runtime, Phase 3 — Knowledge and Memory, Phase 4 — Tools and Integrations, Phase 5 — Security and Observability and Phase 6 — Enterprise Infrastructure).
 
 ## Run locally
 
@@ -28,8 +28,8 @@ ruff format --check .
 | --- | --- |
 | `app/main.py` | FastAPI app factory (`create_app`) and `app` instance. |
 | `app/api/` | Routers: `GET /health`; `/api/v1/runs`, `/api/v1/audit`, `/api/v1/usage`, `/api/v1/conversations`, `/api/v1/knowledge`, `/api/v1/tools`, `/api/v1/approvals`, `/api/v1/integrations/slack` and `GET /metrics` when enabled. Authentication, tenant and permission dependencies in `deps.py`. |
-| `app/core/` | Settings (env vars, `.env`), logging, SQLite helper (`db.py`), tenant ids (`tenancy.py`), outbound address checks (`net.py`). |
-| `app/core/llm/` | Model provider abstraction: base interface, Ollama and OpenAI adapters (with tool calling), model selection and fallback, embeddings, model prices (`pricing.py`). |
+| `app/core/` | Settings (env vars, `.env`), logging, SQLite helper (`db.py`), tenant ids (`tenancy.py`), outbound address checks (`net.py`), cache (`cache.py`), readiness checks and shutdown errors (`lifecycle.py`), SQLite backups (`backup.py`). |
+| `app/core/llm/` | Model provider abstraction: base interface, Ollama, OpenAI, Anthropic and Google adapters (with tool calling), model selection, routes and fallback, circuit breakers (`circuit.py`), embeddings, model prices (`pricing.py`). |
 | `app/observability/` | Request middleware (request id, timing, log line), run traces, Prometheus metrics, token and cost ledger (`usage.py`). |
 | `app/agents/` | Agent execution interface, specialists, Reviewer, Guardian, Browser, registry. |
 | `app/orchestration/` | Planner, plans, orchestration engine, execution state. |
@@ -55,6 +55,16 @@ ruff format --check .
 | `OPENAI_BASE_URL` | OpenAI or OpenAI-compatible endpoint | `https://api.openai.com/v1` |
 | `OLLAMA_BASE_URL` | Ollama server | `http://localhost:11434` |
 | `LLM_TIMEOUT_SECONDS` | Per-request timeout for every provider | `60` |
+| `ANTHROPIC_API_KEY` | Enables the `anthropic` provider | none |
+| `ANTHROPIC_BASE_URL` / `ANTHROPIC_MAX_TOKENS` | Anthropic endpoint / most tokens per answer | `https://api.anthropic.com/v1` / `4096` |
+| `GOOGLE_API_KEY` / `GOOGLE_BASE_URL` | Enables the `google` provider (Gemini API) / its endpoint | none / `https://generativelanguage.googleapis.com/v1beta` |
+| `MODEL_ROUTES` | Per-agent model chains (JSON), see [Model routes and fallback](#model-routes-and-fallback) | none |
+| `LLM_CIRCUIT_FAILURES` / `LLM_CIRCUIT_COOLDOWN_SECONDS` | Consecutive failures that open a model's circuit (`0` = off) / seconds it stays open | `5` / `30` |
+| `CACHE_BACKEND` | `none`, `memory` or `redis`, see [Cache](#cache-appcorecachepy) | `none` |
+| `REDIS_URL` | Redis connection, required with `CACHE_BACKEND=redis` | none |
+| `CACHE_KEY_PREFIX` / `CACHE_TIMEOUT_SECONDS` / `CACHE_MEMORY_MAX_ENTRIES` | Key prefix / most time per cache operation / memory backend size | `koreai` / `0.5` / `10000` |
+| `LLM_CACHE_TTL_SECONDS` / `EMBEDDING_CACHE_TTL_SECONDS` | How long chat answers (`0` = not cached) / embeddings are reused | `0` / `604800` |
+| `SHUTDOWN_GRACE_SECONDS` | On shutdown, time for runs and ingestion in progress to finish | `20` |
 | `MAX_PARALLEL_AGENTS` | Agent runtime: tasks that may run at the same time | `5` |
 | `MAX_PLAN_TASKS` | Agent runtime: most tasks a plan may contain | `8` |
 | `AGENT_TASK_TIMEOUT_SECONDS` | Agent runtime: time limit for one task | `120` |
@@ -112,9 +122,9 @@ ruff format --check .
 | `SLACK_APPROVALS_CHANNEL` / `SLACK_APPROVER_IDS` | Approval requests with buttons / who may press them | none |
 | `SLACK_TIMEOUT_SECONDS` | Per-request timeout to the Slack Web API | `10` |
 
-Secrets (`RUNS_API_KEY`, `METRICS_TOKEN`, `OPENAI_API_KEY`, `QDRANT_API_KEY`,
-`SLACK_BOT_TOKEN`, `SLACK_SIGNING_SECRET` and connector credentials named in
-the tools file) can also be read from a file: set `<NAME>_FILE` to its path
+Secrets (`RUNS_API_KEY`, `METRICS_TOKEN`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`,
+`GOOGLE_API_KEY`, `REDIS_URL`, `QDRANT_API_KEY`, `SLACK_BOT_TOKEN`,
+`SLACK_SIGNING_SECRET` and connector credentials named in the tools file) can also be read from a file: set `<NAME>_FILE` to its path
 (for Docker or Kubernetes secrets) instead of `<NAME>`. See
 [Secrets](#secrets-appsecuritysecretspy).
 
@@ -124,12 +134,21 @@ the tools file) can also be read from a file: set `<NAME>_FILE` to its path
   Adapters translate the neutral `ChatRequest` / `ChatResponse` types to their
   provider's API and raise `ProviderError` subclasses, never raw HTTP errors.
 - Adapters: `OllamaProvider` (native `/api/chat`, always registered, no
-  credentials) and `OpenAIProvider` (Chat Completions, registered only when
-  `OPENAI_API_KEY` is set).
-- `ModelRouter` picks the model asked for, or `DEFAULT_MODEL`, then tries each
-  `FALLBACK_MODEL` in order. Outages, timeouts, 5xx, 429 and auth errors move to
-  the next model; an invalid request (other 4xx) is raised without fallback.
-  A model whose provider is not configured is refused at startup.
+  credentials), `OpenAIProvider` (Chat Completions, registered only when
+  `OPENAI_API_KEY` is set), `AnthropicProvider` (Messages API, only with
+  `ANTHROPIC_API_KEY`) and `GoogleProvider` (Gemini `generateContent`, only
+  with `GOOGLE_API_KEY`).
+- `ModelRouter` picks the model asked for, or the route's chain, or
+  `DEFAULT_MODEL`, then tries each fallback in order. Outages, timeouts, 5xx,
+  429, auth errors (including Gemini's HTTP 400 for an invalid API key) and an
+  answer with neither text nor tool call move to the next model; an invalid
+  request (other 4xx) and a refusal for the request's content (Gemini's safety
+  finish reasons and blocked prompts, Anthropic's `refusal` stop reason,
+  OpenAI's `content_filter` and `refusal`) are raised without fallback. The
+  tokens of an empty answer or a refusal are still counted, in the usage of the answer finally used (or
+  of the error) and in the usage records. A model whose provider is not configured is
+  refused at startup. Routes, circuit breakers and the answer cache are
+  described under [Enterprise infrastructure](#enterprise-infrastructure-phase-6).
 - Each call logs model, latency and token counts. `ChatResponse.usage` carries
   the token counts; runs add them up, `RUN_MAX_TOKENS` caps them and the
   metrics count them per provider and model (no cost in money yet).
@@ -147,12 +166,13 @@ Its first caller is the agent runtime below; it is not exposed over HTTP. Tests 
 Tool calling (Phase 4): `ChatRequest.tools` takes `ToolDefinition`s (name,
 description, JSON Schema) and `ChatResponse.tool_calls` returns the calls
 the model made; `assistant` messages carry their `tool_calls` and `tool`
-messages answer them. Both adapters translate this to their API (OpenAI
+messages answer them. Every adapter translates this to its API (OpenAI
 `tools` / `tool_calls` with JSON-text arguments, Ollama `tools` / `tool_calls`
-with object arguments and `tool_name`). Arguments that are not a JSON object
-are kept as `invalid_arguments` so the agent can tell the model. A model
-without tool support answers an error from its provider.
-Streaming and other providers (Anthropic, Google) are not implemented.
+with object arguments and `tool_name`, Anthropic `tool_use` / `tool_result`
+blocks, Gemini `functionDeclarations` / `functionCall` / `functionResponse`
+parts). Arguments that are not a JSON object are kept as `invalid_arguments`
+so the agent can tell the model. A model without tool support answers an
+error from its provider. Streaming is not implemented.
 
 Embeddings (`app/core/llm/embeddings.py`): `EmbeddingProvider` is implemented
 by `OllamaProvider` (`/api/embed`) and `OpenAIProvider` (`/embeddings`);
@@ -758,7 +778,9 @@ curl "localhost:8000/api/v1/audit?action=approval.&limit=50" -H "X-API-Key: $KEY
   latency by route template, runs by status, active runs and run duration,
   tasks by agent, LLM calls, latency and tokens by provider and model, tool
   calls by tool and status, authentication failures and refusals, Guardian
-  blocks, limits hit, task retries and LLM cost by provider and model.
+  blocks, limits hit, task retries and LLM cost by provider and model;
+  since Phase 6 also circuit breaker state and skipped calls by provider and
+  model, and cache operations by cache and result.
   Labels never hold tenant ids, run ids or user input.
 
 ### Secrets (`app/security/secrets.py`)
@@ -810,7 +832,113 @@ a fake Ollama server and a fake CRM over HTTP: a planned run with a tool call
 held for approval, approval by an approver, the CRM call, cost, trace,
 audit and metrics; a retried provider outage; cancel and resume. In CI,
 `infrastructure/compose/smoke-test.sh` starts the compose stack and checks
-health, authentication and roles against the backend container.
+health, readiness, authentication and roles against the backend container,
+and `infrastructure/compose/prod-smoke-test.sh` does the same for the
+production stack (Phase 6).
+
+## Enterprise infrastructure (Phase 6)
+
+### Model routes and fallback
+
+`MODEL_ROUTES` gives an agent its own model chain, as JSON: a route name to a
+model or a list of models, primary first, the rest its fallbacks in order.
+
+```bash
+MODEL_ROUTES='{"planner": ["anthropic/claude-sonnet-5-5", "openai/gpt-4o-mini"], "creative": "google/gemini-3.8-flash"}'
+```
+
+Routes: `planner`, `reviewer`, `researcher`, `analyst`, `developer`,
+`creative`, and `browser` when the Browser agent is on. Routes not listed use
+`DEFAULT_MODEL` and `FALLBACK_MODEL`. A route name the backend does not know, or
+a model whose provider is not configured, stops it at startup.
+
+Every model has a circuit breaker (`app/core/llm/circuit.py`). After
+`LLM_CIRCUIT_FAILURES` consecutive failures that would move to the next model
+(outages, timeouts, 5xx, 429, auth errors, empty answers) its circuit opens: calls skip it for
+`LLM_CIRCUIT_COOLDOWN_SECONDS` and go straight to the next model in their
+chain. Then one call at a time may test it (half open): a success closes the
+circuit, a failure opens it again. Invalid requests, refusals and cancelled
+calls do not count. When every model of a chain is open or fails, the call fails with
+`AllModelsFailedError`, as before. Changes are logged
+(`llm circuit open model=...`), skipped models are listed in the `skipped`
+attribute of the next `llm.chat` span of the run trace, and `/metrics` has `koreai_llm_circuit_state` and
+`koreai_llm_skipped_total`. The breakers live in the process.
+
+Anthropic needs a cap on answer length (`ANTHROPIC_MAX_TOKENS`, used when a
+request sets none) and accepts temperatures up to 1 (higher values are
+lowered). Gemini 3 models return a signature with their function calls that
+must be sent back on the next turn: the adapter keeps it on the tool call
+(`ToolCall.signature`) and returns it; calls made by another model get the
+placeholder Google documents for that case.
+
+### Cache (`app/core/cache.py`)
+
+`CACHE_BACKEND=redis` shares the cache between backend processes;
+`memory` keeps it in the process (least recently used entries are dropped past
+`CACHE_MEMORY_MAX_ENTRIES`); `none` (default) turns it off.
+
+- Embeddings are cached per text for `EMBEDDING_CACHE_TTL_SECONDS` (7 days):
+  only texts not in the cache are sent to the model, in input order.
+- Chat answers are cached only when `LLM_CACHE_TTL_SECONDS` is above 0, and
+  only complete text answers: answers with tool calls, empty answers and
+  answers cut by a token limit are never stored. A plan or review verdict that
+  is not valid is dropped from the cache (`ModelRouter.forget`), so the same
+  request asks a model again instead of replaying it. An answer the Guardian
+  would block (a credential or a blocked pattern) is never stored.
+- Keys are SHA-256 hashes of the tenant, the kind of entry and the whole
+  request (all messages, tools, parameters and the model chain for chat; the
+  model and text for embeddings), under `CACHE_KEY_PREFIX`. Tenants never
+  share entries.
+- A cache hit makes no model call and records no usage or cost; the LLM span
+  shows `cache_hit`.
+- The cache never fails a request: an operation that errors or takes longer
+  than `CACHE_TIMEOUT_SECONDS` is logged and counts as a miss.
+  `koreai_cache_operations_total{cache,result}` counts hits, misses, stores
+  and errors.
+
+### Readiness and graceful shutdown
+
+`GET /ready` (below) tells a load balancer or orchestrator whether to send
+traffic. On shutdown (SIGTERM or SIGINT), the backend first stops taking new
+work: `/ready` answers `draining`, and new runs, resumes and document uploads
+are refused with 503 (Slack mentions get the busy reply). Uvicorn then stops
+accepting connections and finishes the requests already open (the Docker
+image limits that to 10 seconds with `UVICORN_TIMEOUT_GRACEFUL_SHUTDOWN`), and
+runs and ingestion in progress get `SHUTDOWN_GRACE_SECONDS` to finish.
+Whatever is left is cancelled; runs cancelled that way are marked failed at
+the next start and can be resumed. (The first step chains onto uvicorn's
+signal handler, `app.core.lifecycle.stop_accepting_on_signal`.)
+
+### Backups (`app/core/backup.py`)
+
+```bash
+python -m app.core.backup /data/backups/koreai-2026-12-16.db   # --db PATH, default SQLITE_PATH
+```
+
+It copies the database with SQLite's online backup, so the backend can keep
+running, checks the copy with `PRAGMA integrity_check` under a temporary name,
+and only then publishes it under the name asked for, never replacing an
+existing file: a failed backup leaves nothing behind. Restoring, and the rest of running KoreAI in
+production: [docs/deployment.md](../docs/deployment.md).
+
+### Tests
+
+`tests/llm/test_anthropic.py` and `tests/llm/test_google.py` check each
+adapter's requests and answers against mocked HTTP; `tests/llm/test_routing.py`
+covers routes, breakers (with a fake clock) and settings;
+`tests/cache/` covers both cache backends, keys, failures and the LLM and
+embedding caches; `tests/test_readiness.py`, `tests/knowledge/test_drain.py`,
+`tests/test_services_phase6.py` and `tests/test_backup.py` cover readiness,
+draining, the production wiring and backups. The Redis integration test
+(`tests/cache/test_redis_integration.py`) runs against a real server when
+`REDIS_TEST_URL` is set, as in CI:
+
+```bash
+docker run -d -p 6379:6379 redis:8.12-alpine
+REDIS_TEST_URL=redis://localhost:6379/0 pytest tests/cache/test_redis_integration.py
+```
+
+No test calls a model provider.
 
 ## `GET /health`
 
@@ -822,6 +950,26 @@ Liveness only: it reports that the API process is up and does not check other se
   "service": "koreai-backend",
   "version": "0.1.0",
   "environment": "development",
+  "timestamp": "2026-12-16T00:00:00Z"
+}
+```
+
+## `GET /ready`
+
+Readiness: whether the backend can serve traffic now. It runs every check at
+once, each with a 2 second limit, and never shows error details.
+
+| Status | HTTP | When |
+| --- | --- | --- |
+| `ready` | 200 | Every check passed |
+| `degraded` | 200 | An optional check (`cache`, `vector_store`) failed |
+| `not_ready` | 503 | The `database` check (a read of the SQLite schema) failed |
+| `starting` / `draining` | 503 | Before startup completes / during shutdown |
+
+```json
+{
+  "status": "ready",
+  "checks": {"database": "ok", "cache": "ok", "vector_store": "ok"},
   "timestamp": "2026-12-16T00:00:00Z"
 }
 ```

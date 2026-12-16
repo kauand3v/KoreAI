@@ -3,9 +3,11 @@
 Run locally with ``uvicorn app.main:app --reload`` from the ``backend/`` directory.
 """
 
+import asyncio
+import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from fastapi import FastAPI
 
@@ -13,6 +15,7 @@ from app.api.router import api_router
 from app.api.routes import audit, conversations, knowledge, runs, slack, tools, usage
 from app.api.routes import metrics as metrics_routes
 from app.core.config import Settings, get_settings
+from app.core.lifecycle import ReadinessCheck, stop_accepting_on_signal
 from app.core.logging import configure_logging
 from app.integrations.slack import SlackIntegration
 from app.knowledge import KnowledgeService
@@ -23,6 +26,8 @@ from app.observability.usage import UsageMeter
 from app.orchestration import Orchestrator
 from app.security import APIKeyStore, AuditLog, Authenticator
 from app.tools import Tooling
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -45,6 +50,14 @@ class Services:
     audit: AuditLog | None = None
     #: Token consumption and cost of every model call (GET /api/v1/usage).
     usage: UsageMeter | None = None
+    #: Waits up to the given seconds for runs and ingestions in progress
+    #: (Phase 6: graceful shutdown); called before ``close``.
+    drain: Callable[[float], Awaitable[None]] | None = None
+    #: Refuses new runs and uploads at once, without waiting; called as soon
+    #: as a shutdown signal arrives (Phase 6: graceful shutdown).
+    stop_accepting: Callable[[], None] | None = None
+    #: Dependencies checked by GET /ready, by name.
+    checks: dict[str, ReadinessCheck] = field(default_factory=dict)
 
 
 ServicesFactory = Callable[[Settings], Services]
@@ -53,8 +66,9 @@ ServicesFactory = Callable[[Settings], Services]
 def default_services(settings: Settings, metrics: Metrics | None = None) -> Services:
     """Build the agent runtime, and memory, knowledge, tools and Slack when enabled."""
     from app.agents import BrowserSettings, GuardianAgent, GuardianPolicy
+    from app.core.cache import Cache, CacheSettings, build_cache_backend
     from app.core.db import SQLiteDatabase
-    from app.core.llm import LLMSettings, build_embedder, build_router
+    from app.core.llm import LLMSettings, build_embedder, build_router, circuit_logger
     from app.core.llm.pricing import PriceTable
     from app.integrations.slack import (
         SlackApprovalNotifier,
@@ -92,8 +106,31 @@ def default_services(settings: Settings, metrics: Metrics | None = None) -> Serv
         tools_settings = ToolsSettings.from_env()
         tools_config = ToolsConfig.load(tools_settings.config_path)
 
-    router = build_router(LLMSettings.from_env())
+    llm_settings = LLMSettings.from_env()
+    cache_settings = CacheSettings.from_env()
+    cache_backend = build_cache_backend(cache_settings)
+
+    def cache_for(name: str, ttl: float) -> Cache | None:
+        if cache_backend is None or ttl <= 0:
+            return None
+        return Cache(cache_backend, name, ttl, prefix=cache_settings.key_prefix, observer=metrics)
+
+    guardian = GuardianAgent(GuardianPolicy.from_env())
+    # Answers the Guardian would block are never cached (it checks task
+    # outputs only after the model answered).
+    router = build_router(
+        llm_settings,
+        cache=cache_for("llm", cache_settings.llm_ttl_seconds),
+        may_cache=lambda text: not guardian.check_output(text),
+    )
     router.metrics = metrics
+    if router.breakers is not None and metrics is not None:
+
+        def on_circuit_change(ref, state) -> None:  # noqa: ANN001
+            circuit_logger(ref, state)
+            metrics.llm_circuit(ref.provider, ref.model, state.value)
+
+        router.breakers.on_change = on_circuit_change
     # The runs API always has the database: API keys and the audit log live there.
     db = SQLiteDatabase(settings.sqlite_path)
     audit_log = AuditLog(SQLiteAuditStore(db))
@@ -124,12 +161,12 @@ def default_services(settings: Settings, metrics: Metrics | None = None) -> Serv
                 knowledge_settings.embedding_model,
                 batch_size=knowledge_settings.embedding_batch_size,
                 usage=usage_meter,
+                cache=cache_for("embedding", cache_settings.embedding_ttl_seconds),
             ),
             knowledge_settings,
         )
         knowledge_service.recover()
 
-    guardian = GuardianAgent(GuardianPolicy.from_env())
     slack_client = (
         SlackClient(
             slack_settings.bot_token.get_secret_value(), timeout=slack_settings.timeout_seconds
@@ -173,6 +210,12 @@ def default_services(settings: Settings, metrics: Metrics | None = None) -> Serv
         tenant_permissions=tenant_permissions,
         usage_meter=usage_meter,
     )
+    unknown_routes = sorted(set(llm_settings.routes) - set(orchestrator.model_routes()))
+    if unknown_routes:
+        raise ValueError(
+            f"MODEL_ROUTES names unknown routes: {', '.join(unknown_routes)} "
+            f"(available: {', '.join(orchestrator.model_routes())})"
+        )
     if tenant_permissions is not None:
         tenant_permissions.validate_against(
             orchestrator.agents.names(), tooling.registry.names() if tooling else None
@@ -210,7 +253,32 @@ def default_services(settings: Settings, metrics: Metrics | None = None) -> Serv
         if slack_client is not None:
             await slack_client.aclose()
         await router.registry.aclose()
+        if cache_backend is not None:
+            await cache_backend.aclose()
         db.close()
+
+    def stop_accepting() -> None:
+        orchestrator.accepting = False
+        if knowledge_service is not None:
+            knowledge_service.accepting = False
+
+    async def drain(grace_seconds: float) -> None:
+        work = [orchestrator.drain(grace_seconds)]
+        if knowledge_service is not None:
+            work.append(knowledge_service.drain(grace_seconds))
+        await asyncio.gather(*work)
+
+    async def check_database() -> None:
+        # Reads the schema page, so the file itself must be readable. In a
+        # thread: a lock held elsewhere (busy_timeout is 5 s) must not stall
+        # the event loop past the readiness check's time limit.
+        await asyncio.to_thread(db.query_one, "SELECT count(*) FROM sqlite_master")
+
+    checks = {"database": ReadinessCheck(check_database, required=True)}
+    if cache_backend is not None:
+        checks["cache"] = ReadinessCheck(cache_backend.ping)
+    if knowledge_service is not None:
+        checks["vector_store"] = ReadinessCheck(knowledge_service.ping)
 
     return Services(
         orchestrator=orchestrator,
@@ -222,6 +290,9 @@ def default_services(settings: Settings, metrics: Metrics | None = None) -> Serv
         api_keys=api_keys,
         audit=audit_log,
         usage=usage_meter,
+        drain=drain,
+        stop_accepting=stop_accepting,
+        checks=checks,
     )
 
 
@@ -244,8 +315,19 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.metrics = metrics_registry
+        app.state.readiness_checks = {}
+        app.state.draining = False
+
+        def begin_draining(stop: Callable[[], None] | None = None) -> None:
+            app.state.draining = True
+            if stop is not None:
+                stop()
+
         if not settings.runs_api_enabled:
-            yield
+            app.state.started = True
+            with stop_accepting_on_signal(begin_draining):
+                yield
+            app.state.draining = True
             return
         services = services_factory(settings)
         try:
@@ -262,10 +344,22 @@ def create_app(
         app.state.knowledge = services.knowledge
         app.state.tooling = services.tooling
         app.state.slack = services.slack
+        app.state.readiness_checks = services.checks
+        app.state.started = True
         try:
-            yield
+            # From the shutdown signal on, new work is refused while uvicorn
+            # finishes the requests already open (see app.core.lifecycle).
+            with stop_accepting_on_signal(lambda: begin_draining(services.stop_accepting)):
+                yield
         finally:
-            await services.close()
+            app.state.draining = True
+            try:
+                if services.drain is not None and settings.shutdown_grace_seconds > 0:
+                    await services.drain(settings.shutdown_grace_seconds)
+            except Exception:
+                logger.exception("draining work in progress failed")
+            finally:
+                await services.close()
 
     app = FastAPI(title=settings.app_name, version=settings.app_version, lifespan=lifespan)
     app.dependency_overrides[get_settings] = lambda: settings

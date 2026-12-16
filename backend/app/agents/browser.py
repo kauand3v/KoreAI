@@ -288,7 +288,7 @@ class BrowserAgent(Agent):
         try:
             response = await self._client.chat(request, self._model)
         except LLMError as exc:
-            raise AgentError(self.name, f"LLM call failed: {exc}") from exc
+            raise AgentError(self.name, f"LLM call failed: {exc}", usage=exc.usage) from exc
         if not response.content.strip():
             raise AgentError(self.name, "LLM returned an empty answer", usage=response.usage)
         return AgentResult(

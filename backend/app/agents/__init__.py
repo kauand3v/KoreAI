@@ -22,6 +22,7 @@ from .base import (
     ChatClient,
     HistoryMessage,
     TaskInput,
+    forget_answer,
 )
 from .browser import BrowserAgent, BrowserError, BrowserSettings, Page, SafeFetcher
 from .guardian import GuardianAgent, GuardianFinding, GuardianPolicy
@@ -58,6 +59,7 @@ __all__ = [
     "ReviewVerdict",
     "ReviewerAgent",
     "StructuredOutputError",
+    "forget_answer",
     "TaskInput",
     "UnknownAgentError",
     "build_specialists",

@@ -87,9 +87,13 @@ class SlackEventHandler:
             await self._say(channel, thread_ts, HELP_TEXT)
             return
         per_tenant = self.max_active_runs_per_tenant
-        if self.orchestrator.active_runs >= self.max_active_runs or (
-            per_tenant is not None
-            and self.orchestrator.active_runs_for(self.settings.tenant_id) >= per_tenant
+        if (
+            not self.orchestrator.accepting
+            or self.orchestrator.active_runs >= self.max_active_runs
+            or (
+                per_tenant is not None
+                and self.orchestrator.active_runs_for(self.settings.tenant_id) >= per_tenant
+            )
         ):
             await self._say(channel, thread_ts, BUSY_TEXT)
             return

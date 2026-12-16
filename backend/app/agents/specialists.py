@@ -16,6 +16,7 @@ free text.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from app.tools import ToolExecutor
@@ -98,15 +99,19 @@ def build_specialists(
     *,
     retriever: ChunkRetriever | None = None,
     tools: ToolExecutor | None = None,
+    client_for: Callable[[str], ChatClient] | None = None,
 ) -> list[LLMAgent]:
     """Create the built-in specialised agents, all using ``client``.
 
     With ``retriever``, the Researcher searches the tenant's documents. With
     ``tools``, each agent gets the tools granted to it, and its description
-    lists them so the planner can route tasks that need them.
+    lists them so the planner can route tasks that need them. With
+    ``client_for``, each agent uses ``client_for(<agent name>)`` instead of
+    ``client`` (its model route, Phase 6).
     """
     agents: list[LLMAgent] = []
     for spec in SPECIALISTS:
+        agent_client = client_for(spec.name) if client_for is not None else client
         toolbox = tools.toolbox(spec.name) if tools is not None else None
         if spec.name == "researcher" and retriever is not None:
             spec = RESEARCHER_WITH_DOCUMENTS
@@ -122,8 +127,8 @@ def build_specialists(
         options = {"toolbox": toolbox, "planner_description": spec.description}
         if spec is RESEARCHER_WITH_DOCUMENTS:
             agents.append(
-                KnowledgeAgent(spec.name, description, prompt, client, retriever, **options)
+                KnowledgeAgent(spec.name, description, prompt, agent_client, retriever, **options)
             )
         else:
-            agents.append(LLMAgent(spec.name, description, prompt, client, **options))
+            agents.append(LLMAgent(spec.name, description, prompt, agent_client, **options))
     return agents

@@ -22,6 +22,7 @@ import hashlib
 import logging
 import unicodedata
 
+from app.core.lifecycle import ShuttingDownError
 from app.core.llm import Embedder, LLMError
 from app.core.tenancy import validate_tenant_id
 from app.observability.usage import use_usage_scope
@@ -79,6 +80,8 @@ class KnowledgeService:
             min_score=self.settings.min_score,
         )
         self._tasks: dict[str, asyncio.Task[None]] = {}
+        #: False once :meth:`drain` started: no new document is accepted.
+        self.accepting = True
 
     def recover(self) -> int:
         """Mark documents interrupted by a previous shutdown as failed."""
@@ -101,8 +104,11 @@ class KnowledgeService:
         """Accept a document and start ingesting it in the background.
 
         Must be called from a running event loop. Raises
-        :class:`DocumentRejectedError` or :class:`TooManyIngestionsError`.
+        :class:`DocumentRejectedError`, :class:`TooManyIngestionsError`, or
+        :class:`~app.core.lifecycle.ShuttingDownError` once :meth:`drain` started.
         """
+        if not self.accepting:
+            raise ShuttingDownError("documents")
         validate_tenant_id(tenant_id)
         if content_type != PDF_CONTENT_TYPE:
             raise DocumentRejectedError("only PDF documents are supported")
@@ -254,6 +260,27 @@ class KnowledgeService:
         self, tenant_id: str, query: str, *, top_k: int | None = None
     ) -> list[RetrievedChunk]:
         return await self.retriever.retrieve(tenant_id, query, top_k=top_k)
+
+    async def drain(self, grace_seconds: float) -> int:
+        """Stop accepting documents and wait up to ``grace_seconds`` for the
+        ingestions in progress. Returns how many are still running."""
+        self.accepting = False
+        tasks = set(self._tasks.values())
+        if tasks and grace_seconds > 0:
+            await asyncio.wait(tasks, timeout=grace_seconds)
+        left = sum(1 for task in tasks if not task.done())
+        if left:
+            logger.warning(
+                "ingestions still in progress at shutdown will be cancelled count=%d", left
+            )
+        return left
+
+    async def ping(self) -> None:
+        """Raise :class:`~app.knowledge.vector_store.VectorStoreError` unless the
+        vector store answers (readiness check)."""
+        ping = getattr(self.store, "ping", None)
+        if ping is not None:
+            await ping()
 
     async def aclose(self) -> None:
         """Cancel ingestions in progress and release the vector store."""

@@ -8,8 +8,45 @@ from typing import Any
 
 import httpx
 
-from .errors import ProviderResponseError, ProviderUnavailableError, error_for_status
-from .types import ChatRequest, ChatResponse
+from .errors import (
+    InvalidRequestError,
+    ProviderError,
+    ProviderResponseError,
+    ProviderUnavailableError,
+    error_for_status,
+)
+from .types import ChatRequest, ChatResponse, Usage
+
+
+def usage_object(provider: str, value: Any) -> dict[str, Any]:
+    """A provider's token usage object, ``{}`` when the answer has none.
+
+    Anything else than an object is an unusable answer, so the router tries
+    the next model instead of failing on it.
+    """
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ProviderResponseError(provider, "usage is not an object")
+    return value
+
+
+def token_count(provider: str, value: Any) -> int:
+    """A token count from a usage object: 0 when missing; anything else than
+    a non-negative integer is an unusable answer (the router falls back)."""
+    if value is None:
+        return 0
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ProviderResponseError(provider, "a token count is not a non-negative integer")
+    return value
+
+
+def refusal(provider: str, message: str, usage: Usage) -> InvalidRequestError:
+    """The error for a request refused for its content: final (no fallback,
+    not counted by the circuit breaker), with the tokens it was billed."""
+    error = InvalidRequestError(provider, message)
+    error.usage = usage
+    return error
 
 
 class LLMProvider(ABC):
@@ -60,7 +97,7 @@ class HTTPProvider(LLMProvider):
             ) from exc
 
         if response.status_code >= 400:
-            raise error_for_status(self.name, response.status_code, response.text)
+            raise self._status_error(response.status_code, response.text)
 
         try:
             data = response.json()
@@ -69,6 +106,10 @@ class HTTPProvider(LLMProvider):
         if not isinstance(data, dict):
             raise ProviderResponseError(self.name, "response JSON is not an object")
         return data
+
+    def _status_error(self, status_code: int, body: str) -> ProviderError:
+        """The error for an HTTP error answer; adapters refine it for their API."""
+        return error_for_status(self.name, status_code, body)
 
     async def aclose(self) -> None:
         if self._owns_client:

@@ -23,6 +23,9 @@ out/
 infrastructure/compose/connectors.env
 infrastructure/compose/config/tools.json
 infrastructure/compose/config/tenants.json
+infrastructure/compose/production.env
+infrastructure/compose/secrets/*
+!infrastructure/compose/secrets/README.md
 
 # OS / editors
 .DS_Store

@@ -39,27 +39,33 @@ class ToolCall(BaseModel):
     name: str
     arguments: dict[str, Any] = Field(default_factory=dict)
     invalid_arguments: str | None = None
+    #: Opaque data the provider requires back with the call in the next request
+    #: (Gemini's thought signature). Other providers ignore it.
+    signature: str | None = None
 
     @classmethod
-    def from_wire(cls, call_id: object, name: object, arguments: object) -> ToolCall:
+    def from_wire(
+        cls, call_id: object, name: object, arguments: object, *, signature: str | None = None
+    ) -> ToolCall:
         """Build a call from a provider's fields; ``arguments`` is a dict or JSON text."""
         if not isinstance(name, str) or not name:
             raise ValueError("tool call has no function name")
         if not isinstance(call_id, str) or not call_id:
             call_id = f"call_{uuid.uuid4().hex[:24]}"
+        common: dict[str, Any] = {"id": call_id, "name": name, "signature": signature}
         if isinstance(arguments, dict):
-            return cls(id=call_id, name=name, arguments=arguments)
+            return cls(**common, arguments=arguments)
         if arguments is None or arguments == "":
-            return cls(id=call_id, name=name)
+            return cls(**common)
         if isinstance(arguments, str):
             try:
                 decoded = json.loads(arguments)
             except ValueError:
                 decoded = None
             if isinstance(decoded, dict):
-                return cls(id=call_id, name=name, arguments=decoded)
-            return cls(id=call_id, name=name, invalid_arguments=arguments[:2000])
-        return cls(id=call_id, name=name, invalid_arguments=str(arguments)[:2000])
+                return cls(**common, arguments=decoded)
+            return cls(**common, invalid_arguments=arguments[:2000])
+        return cls(**common, invalid_arguments=str(arguments)[:2000])
 
 
 class Message(BaseModel):

@@ -26,6 +26,17 @@ class ChatClient(Protocol):
     ) -> ChatResponse: ...
 
 
+async def forget_answer(
+    client: ChatClient, request: ChatRequest, model: ModelRef | str | None = None
+) -> None:
+    """Tell ``client`` its answer to ``request`` was unusable, so that a cached
+    copy is not replayed (the router drops it; clients without a cache have
+    nothing to forget and need no ``forget`` method)."""
+    forget = getattr(client, "forget", None)
+    if forget is not None:
+        await forget(request, model)
+
+
 class TaskInput(BaseModel):
     """The result of an earlier task, handed to a task that depends on it."""
 

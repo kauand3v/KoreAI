@@ -84,6 +84,12 @@ class QdrantVectorStore:
             )
         return response.status_code, body
 
+    async def ping(self) -> None:
+        """Raise :class:`VectorStoreError` unless Qdrant answers an
+        authenticated request. ``/readyz`` would not do: Qdrant serves it
+        without the API key, so a wrong key would still look ready."""
+        await self._call("GET", "/collections")
+
     def _path(self, suffix: str = "") -> str:
         return f"/collections/{self.collection}{suffix}"
 

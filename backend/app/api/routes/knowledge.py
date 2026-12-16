@@ -24,6 +24,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response,
 from pydantic import BaseModel, Field
 
 from app.api.deps import CurrentPrincipal, TenantId, authenticate, get_audit, get_knowledge, require
+from app.core.lifecycle import ShuttingDownError
 from app.knowledge import (
     DocumentBusyError,
     DocumentRecord,
@@ -98,6 +99,8 @@ async def upload_document(
         record = knowledge.submit(tenant_id, filename, data, content_type)
     except TooManyIngestionsError as exc:
         raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, str(exc)) from exc
+    except ShuttingDownError as exc:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(exc)) from exc
     except DocumentRejectedError as exc:
         raise HTTPException(422, str(exc)) from exc
     audit.record(

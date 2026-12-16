@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Smoke test of the compose stack: the backend image starts with its
-# dependencies, answers /health, and serves the runs API with API keys made by
+# dependencies, answers /health and /ready, and serves the runs API with API keys made by
 # the operator CLI, roles included. CI runs it after building the images.
 #
 # Run from the repository root:
@@ -14,6 +14,7 @@ export COMPOSE_PROJECT_NAME=koreai-smoke
 export BACKEND_PORT=${SMOKE_BACKEND_PORT:-18000}
 export QDRANT_PORT=${SMOKE_QDRANT_PORT:-16333}
 export POSTGRES_PORT=${SMOKE_POSTGRES_PORT:-15432}
+export REDIS_PORT=${SMOKE_REDIS_PORT:-16379}
 export RUNS_API_ENABLED=true AUTH_MODE=api_keys MEMORY_ENABLED=true
 compose=(docker compose -f infrastructure/compose/docker-compose.yml)
 base="http://localhost:${BACKEND_PORT}"
@@ -49,6 +50,7 @@ viewer=$(key viewer)
 admin=$(key admin)
 
 expect 200 "$base/health"
+expect 200 "$base/ready"
 expect 401 "$base/api/v1/runs"
 expect 200 -H "Authorization: Bearer $viewer" "$base/api/v1/runs"
 expect 403 -X POST -H "Authorization: Bearer $viewer" -H "Content-Type: application/json" \
