@@ -3,7 +3,7 @@ import asyncio
 import pytest
 
 from app.agents import AgentError, ReviewerAgent
-from app.core.llm import RateLimitError
+from app.core.llm import AllModelsFailedError, RateLimitError, Usage
 
 from .conftest import ScriptedClient
 
@@ -42,3 +42,10 @@ def test_llm_failure_is_an_agent_error():
     client = ScriptedClient([RateLimitError("openai", "slow down")])
     with pytest.raises(AgentError, match="reviewer"):
         asyncio.run(ReviewerAgent(client).review("o", "r"))
+
+
+def test_tokens_of_failed_empty_answers_are_kept_by_the_reviewer():
+    client = ScriptedClient([AllModelsFailedError([], usage=Usage(completion_tokens=3))])
+    with pytest.raises(AgentError) as info:
+        asyncio.run(ReviewerAgent(client).review("o", "r"))
+    assert info.value.usage.completion_tokens == 3

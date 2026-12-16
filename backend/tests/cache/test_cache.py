@@ -96,6 +96,12 @@ class FakeRedis:
         assert transaction is False
         return FakePipeline(self)
 
+    async def delete(self, *keys):
+        if self.error:
+            raise self.error
+        for key in keys:
+            self.data.pop(key, None)
+
     async def ping(self):
         if self.error:
             raise self.error
@@ -112,6 +118,9 @@ def test_redis_cache_reads_and_writes_with_ttl_in_milliseconds():
     assert client.data == {"k1": (b"v1", 1500), "k2": (b"v2", 1500)}
     assert run(cache.get_many(["k1", "nope"])) == [b"v1", None]
     assert run(cache.get_many([])) == []
+    run(cache.delete_many(["k1", "nope"]))
+    run(cache.delete_many([]))
+    assert client.data == {"k2": (b"v2", 1500)}
     run(cache.ping())
     run(cache.aclose())
     assert client.closed
@@ -123,6 +132,8 @@ def test_redis_errors_become_cache_errors():
         run(cache.get_many(["k"]))
     with pytest.raises(CacheError):
         run(cache.set_many({"k": b"v"}, 1))
+    with pytest.raises(CacheError):
+        run(cache.delete_many(["k"]))
     with pytest.raises(CacheError):
         run(cache.ping())
 
@@ -154,6 +165,9 @@ class Broken(CacheBackend):
     async def set_many(self, items, ttl_seconds):
         raise CacheError("down")
 
+    async def delete_many(self, keys):
+        raise CacheError("down")
+
     async def ping(self):
         raise CacheError("down")
 
@@ -169,6 +183,9 @@ def test_cache_layer_stores_json_under_prefixed_hashed_keys():
     run(cache.set(key, {"content": "hello"}))
     assert run(cache.get(key)) == {"content": "hello"}
     assert list(backend._entries) == [f"tenant-a-env:llm:{key}"]
+    run(cache.delete(key))
+    run(cache.delete(key))  # already gone: nothing to do
+    assert list(backend._entries) == []
 
     ops = metrics.cache_operations
     assert ops.labels("llm", "miss")._value.get() == 1
@@ -186,7 +203,8 @@ def test_a_failing_backend_is_a_miss_and_never_raises(caplog):
     cache = Cache(Broken(), "embedding", 60, observer=metrics)
     assert run(cache.get_many(["a", "b"])) == [None, None]
     run(cache.set_many({"a": [1.0]}))  # no exception
-    assert metrics.cache_operations.labels("embedding", "error")._value.get() == 3
+    run(cache.delete("a"))  # no exception
+    assert metrics.cache_operations.labels("embedding", "error")._value.get() == 4
     assert "cache read failed" in caplog.text
 
 

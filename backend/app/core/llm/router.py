@@ -182,12 +182,28 @@ class ModelRouter:
             await self.cache.set(key, response.model_dump(mode="json"))  # type: ignore[union-attr]
         return response
 
+    async def forget(
+        self,
+        request: ChatRequest,
+        model: ModelRef | str | None = None,
+        *,
+        route: str | None = None,
+    ) -> None:
+        """Drop the cached answer to ``request``, if any: the caller found it
+        unusable (e.g. not valid JSON), so the same request must ask a model
+        again instead of replaying it."""
+        key = self._cache_key(request, self.chain(model, route=route))
+        if key is not None:
+            await self.cache.delete(key)  # type: ignore[union-attr]
+
     async def _call_chain(
         self, request: ChatRequest, chain: list[ModelRef], route: str | None
     ) -> ChatResponse:
         errors: list[tuple[str, ProviderError]] = []
         skipped: list[str] = []
         attempt = 0
+        # Tokens of empty answers: billed, so added to the usage the caller sees.
+        wasted = Usage()
         for ref in chain:
             ticket = self.breakers.acquire(ref) if self.breakers is not None else None
             if self.breakers is not None and ticket is None:
@@ -227,6 +243,7 @@ class ModelRouter:
                         self._record_usage(
                             ref, response.usage.prompt_tokens, response.usage.completion_tokens
                         )
+                        wasted = wasted + response.usage
                         raise ProviderResponseError(
                             ref.provider,
                             f"empty answer from {ref} (finish reason {response.finish_reason})",
@@ -249,6 +266,8 @@ class ModelRouter:
                         else:
                             self.breakers.release(ref, ticket)
                     if not exc.retryable:
+                        if wasted.total_tokens:
+                            exc.usage = wasted
                         raise
                     errors.append((str(ref), exc))
                     continue
@@ -287,9 +306,12 @@ class ModelRouter:
                     usage.completion_tokens,
                     bool(errors),
                 )
+                if wasted.total_tokens:
+                    # Recorded per call above; the caller's total includes both.
+                    response = response.model_copy(update={"usage": usage + wasted})
                 return response
 
-        raise AllModelsFailedError(errors)
+        raise AllModelsFailedError(errors, usage=wasted)
 
     def _cache_key(self, request: ChatRequest, chain: list[ModelRef]) -> str | None:
         if self.cache is None:
@@ -384,6 +406,9 @@ class RoutedClient:
 
     async def chat(self, request: ChatRequest, model: ModelRef | str | None = None) -> ChatResponse:
         return await self.router.chat(request, model, route=self.route)
+
+    async def forget(self, request: ChatRequest, model: ModelRef | str | None = None) -> None:
+        await self.router.forget(request, model, route=self.route)
 
 
 #: Finish reasons that mean the answer was cut short: never cached.

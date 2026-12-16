@@ -32,9 +32,12 @@ git push origin v0.6.0
 
 | Tag pushed | Image tags published |
 | --- | --- |
-| `v0.6.0` | `0.6.0`, `0.6`, `latest`, `sha-<short sha>` |
+| `v0.6.0` | `0.6.0`, `sha-<short sha>` |
 | `v0.6.0-rc.1` | `0.6.0-rc.1`, `sha-<short sha>` |
 | manual run of the workflow on a branch | `sha-<short sha>` |
+
+There is no `latest` or `0.6` tag: deploy an exact version (`KOREAI_VERSION`),
+so the backend and the Control Center always come from the same release.
 
 Each image carries an SBOM and a build provenance attestation:
 

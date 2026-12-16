@@ -7,7 +7,13 @@ import pytest
 
 from app.agents import AgentError, AgentRegistry, AgentTask, KnowledgeAgent, LLMAgent
 from app.agents.llm_agent import TOOLS_NOTICE
-from app.core.llm import ChatResponse, ProviderUnavailableError, ToolCall, Usage
+from app.core.llm import (
+    AllModelsFailedError,
+    ChatResponse,
+    ProviderUnavailableError,
+    ToolCall,
+    Usage,
+)
 from app.orchestration import (
     OrchestrationSettings,
     Orchestrator,
@@ -113,6 +119,17 @@ def test_llm_errors_in_the_loop_keep_usage_and_records():
 
     assert info.value.usage.prompt_tokens == 10
     assert len(t.tool_calls) == 1
+
+
+def test_tokens_of_failed_empty_answers_are_kept():
+    # Every model answered empty: the router's error carries the billed tokens.
+    client = ScriptedClient([AllModelsFailedError([], usage=Usage(prompt_tokens=7))])
+    agent = LLMAgent("analyst", "d", "prompt", client)
+
+    with pytest.raises(AgentError, match="LLM call failed") as info:
+        asyncio.run(agent.run(task()))
+
+    assert info.value.usage.prompt_tokens == 7
 
 
 def test_agents_without_tools_make_one_plain_call():

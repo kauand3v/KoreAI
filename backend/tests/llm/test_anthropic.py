@@ -210,6 +210,9 @@ def test_http_errors_map_to_provider_errors(status, error):
         {"content": [{"type": "text"}]},
         {"content": [{"type": "tool_use", "id": "t"}]},
         {"content": ["text"]},
+        # Usage that is not an object: an unusable answer, so the router falls back.
+        {"content": [{"type": "text", "text": "hi"}], "usage": [12, 5]},
+        {"content": [{"type": "text", "text": "hi"}], "usage": "12"},
     ],
 )
 def test_malformed_answers_are_response_errors(payload):

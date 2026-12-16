@@ -344,6 +344,8 @@ def test_an_empty_gemini_answer_falls_back_to_the_next_model():
         {"candidates": [{"content": {"parts": "x"}}]},
         {"candidates": [{"content": {"parts": ["x"]}}]},
         {"candidates": [{"content": {"parts": [{"functionCall": {"args": {}}}]}}]},
+        # Usage that is not an object: an unusable answer, so the router falls back.
+        answer([{"text": "hi"}], usageMetadata=[9, 4]),
     ],
 )
 def test_malformed_answers_are_response_errors(payload):

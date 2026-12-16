@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from app.core.llm import ProviderUnavailableError
+from app.core.llm import AllModelsFailedError, ProviderUnavailableError, Usage
 from app.orchestration import Planner, PlanningError
 
 from .conftest import ScriptedClient
@@ -64,6 +64,16 @@ def test_llm_failure_is_planning_error():
     client = ScriptedClient([ProviderUnavailableError("ollama", "down")])
     with pytest.raises(PlanningError, match="down"):
         asyncio.run(Planner(client).plan("o", AGENTS, max_tasks=4))
+
+
+def test_tokens_of_failed_empty_answers_count_in_the_planning_error():
+    client = ScriptedClient(
+        ["not json", AllModelsFailedError([], usage=Usage(prompt_tokens=7, completion_tokens=3))]
+    )
+    with pytest.raises(PlanningError) as info:
+        asyncio.run(Planner(client).plan("o", AGENTS, max_tasks=4))
+    # 15 for the invalid plan, 10 for the empty answers before the failure.
+    assert info.value.usage.total_tokens == 25
 
 
 def test_needs_agents_and_attempts():

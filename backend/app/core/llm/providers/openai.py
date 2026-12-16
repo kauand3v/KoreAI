@@ -11,7 +11,7 @@ from typing import Any
 
 import httpx
 
-from ..base import HTTPProvider
+from ..base import HTTPProvider, usage_object
 from ..embeddings import EmbeddingProvider, EmbeddingResponse, check_vectors
 from ..errors import ConfigurationError, InvalidRequestError, ProviderResponseError
 from ..types import ChatRequest, ChatResponse, Message, ToolCall, Usage
@@ -72,7 +72,7 @@ class OpenAIProvider(HTTPProvider, EmbeddingProvider):
         if not isinstance(content, str):
             raise ProviderResponseError(self.name, "choices[0].message.content is not text")
 
-        usage = data.get("usage") or {}
+        usage = usage_object(self.name, data.get("usage"))
         return ChatResponse(
             content=content,
             tool_calls=tool_calls,
@@ -110,7 +110,7 @@ class OpenAIProvider(HTTPProvider, EmbeddingProvider):
             vectors = [i["embedding"] for i in sorted(items, key=lambda i: i["index"])]
         except (KeyError, TypeError) as exc:
             raise ProviderResponseError(self.name, "data items need index and embedding") from exc
-        usage = data.get("usage") or {}
+        usage = usage_object(self.name, data.get("usage"))
         return EmbeddingResponse(
             vectors=check_vectors(self.name, vectors, len(texts)),
             provider=self.name,

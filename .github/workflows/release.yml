@@ -6,9 +6,10 @@ name: Release
 #   git tag v0.6.0 && git push origin v0.6.0
 #
 # A tag vX.Y.Z publishes ghcr.io/<owner>/koreai-backend and koreai-frontend as
-# X.Y.Z, X.Y, latest and sha-<short sha>. A pre-release tag (vX.Y.Z-rc.1)
-# publishes only X.Y.Z-rc.1 and sha-<short sha>. A manual run from a branch
-# publishes only sha-<short sha>. Every image carries an SBOM and a build
+# X.Y.Z and sha-<short sha> (vX.Y.Z-rc.1: X.Y.Z-rc.1). A manual run from a
+# branch publishes only sha-<short sha>. No floating tag (X.Y, latest): the
+# two images are built by separate jobs, so a shared tag could point at a new
+# backend and an old frontend if one build failed or two releases overlapped. Every image carries an SBOM and a build
 # provenance attestation. Deploying them: docs/deployment.md.
 
 on:
@@ -55,9 +56,9 @@ jobs:
         uses: docker/metadata-action@v6
         with:
           images: ghcr.io/${{ github.repository_owner }}/koreai-${{ matrix.component }}
+          flavor: latest=false
           tags: |
             type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
             type=sha
 
       - name: Build and push

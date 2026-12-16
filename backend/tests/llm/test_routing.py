@@ -370,6 +370,32 @@ def test_when_every_model_answers_empty_the_call_fails(request_):
         asyncio.run(router.chat(request_))
     assert [type(e) for _, e in caught.value.errors] == [ProviderResponseError] * 2
     assert "empty answer from openai/m (finish reason stop)" in str(caught.value)
+    # Both empty answers were billed: the error carries their tokens.
+    assert caught.value.usage == Usage(prompt_tokens=14, completion_tokens=6)
+
+
+def test_tokens_of_an_empty_answer_count_in_the_answer_used(request_):
+    meter = Meter()
+    router = ModelRouter(
+        ProviderRegistry([Empty("openai"), Empty("ollama", "fine")]),
+        "openai/m",
+        ["ollama/m"],
+        usage=meter,
+    )
+    response = asyncio.run(router.chat(request_))
+    assert response.content == "fine"
+    # Runs add up ChatResponse.usage, so it includes the empty answer's tokens;
+    # the usage ledger has one record per call, none counted twice.
+    assert response.usage == Usage(prompt_tokens=14, completion_tokens=6)
+    assert meter.calls == [("openai", "m", 7, 3), ("ollama", "m", 7, 3)]
+
+
+def test_an_error_after_an_empty_answer_carries_its_tokens(request_):
+    refusing = Flaky("ollama", error=InvalidRequestError("ollama", "refused"))
+    router = ModelRouter(ProviderRegistry([Empty("openai"), refusing]), "openai/m", ["ollama/m"])
+    with pytest.raises(InvalidRequestError) as caught:
+        asyncio.run(router.chat(request_))
+    assert caught.value.usage == Usage(prompt_tokens=7, completion_tokens=3)
 
 
 def test_an_answer_with_only_tool_calls_is_not_empty(request_):

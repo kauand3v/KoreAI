@@ -82,6 +82,10 @@ class CacheBackend(ABC):
         """Store every item for ``ttl_seconds``."""
 
     @abstractmethod
+    async def delete_many(self, keys: Sequence[str]) -> None:
+        """Remove every key (missing keys are ignored)."""
+
+    @abstractmethod
     async def ping(self) -> None:
         """Raise :class:`CacheError` unless the backend answers."""
 
@@ -125,6 +129,10 @@ class MemoryCache(CacheBackend):
         while len(self._entries) > self.max_entries:
             self._entries.popitem(last=False)
 
+    async def delete_many(self, keys: Sequence[str]) -> None:
+        for key in keys:
+            self._entries.pop(key, None)
+
     async def ping(self) -> None:
         return None
 
@@ -165,6 +173,10 @@ class RedisCache(CacheBackend):
                 await pipe.execute()
 
         await self._call(write())
+
+    async def delete_many(self, keys: Sequence[str]) -> None:
+        if keys:
+            await self._call(self._client.delete(*keys))
 
     async def ping(self) -> None:
         await self._call(self._client.ping())
@@ -259,6 +271,13 @@ class Cache:
             self._error("write", exc, len(items))
             return
         self._observe("store", len(items))
+
+    async def delete(self, key: str) -> None:
+        """Remove ``key``, e.g. a value found unusable after it was stored."""
+        try:
+            await self.backend.delete_many([self._full_key(key)])
+        except CacheError as exc:
+            self._error("delete", exc, 1)
 
     def _error(self, operation: str, exc: CacheError, count: int) -> None:
         logger.warning(

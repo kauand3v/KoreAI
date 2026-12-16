@@ -15,6 +15,7 @@ from app.agents import (
     SafeFetcher,
 )
 from app.agents.browser import find_urls, html_to_text
+from app.core.llm import AllModelsFailedError, Usage
 from app.orchestration import build_orchestrator
 
 from .conftest import ScriptedClient
@@ -185,6 +186,15 @@ def test_agent_errors():
         asyncio.run(agent.run(make_task("https://example.com/a https://example.com/b")))
     with pytest.raises(AgentError, match="no page could be fetched"):
         asyncio.run(agent.run(make_task("https://evil.com/")))
+
+
+def test_tokens_of_failed_empty_answers_are_kept_by_the_browser_agent():
+    client = ScriptedClient([AllModelsFailedError([], usage=Usage(prompt_tokens=7))])
+    agent = BrowserAgent(client, fetcher(html_response))
+
+    with pytest.raises(AgentError, match="LLM call failed") as info:
+        asyncio.run(agent.run(make_task("Read https://example.com/edital")))
+    assert info.value.usage.prompt_tokens == 7
 
 
 def test_description_names_allowed_domains():

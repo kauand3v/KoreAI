@@ -17,7 +17,7 @@ from pydantic import BaseModel, Field
 from app.core.llm import ChatRequest, LLMError, Message, ModelRef, Usage
 from app.knowledge.citations import Citation
 
-from .base import AgentError, ChatClient
+from .base import AgentError, ChatClient, forget_answer
 from .knowledge import render_sources
 from .structured import StructuredOutputError, parse_json_object
 
@@ -89,10 +89,11 @@ class ReviewerAgent:
         try:
             response = await self._client.chat(request, self._model)
         except LLMError as exc:
-            raise AgentError(self.name, f"LLM call failed: {exc}") from exc
+            raise AgentError(self.name, f"LLM call failed: {exc}", usage=exc.usage) from exc
         try:
             verdict = parse_json_object(response.content, ReviewVerdict)
         except StructuredOutputError as exc:
+            await forget_answer(self._client, request, self._model)
             raise AgentError(self.name, f"invalid verdict: {exc}", usage=response.usage) from exc
         return Review(
             verdict=verdict,

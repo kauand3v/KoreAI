@@ -144,7 +144,9 @@ Secrets (`RUNS_API_KEY`, `METRICS_TOKEN`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`,
   answer with neither text nor tool call move to the next model; an invalid
   request (other 4xx) and a refusal for the request's content (Gemini's safety
   finish reasons and blocked prompts, Anthropic's `refusal` stop reason,
-  OpenAI's `content_filter`) are raised without fallback. A model whose provider is not configured is
+  OpenAI's `content_filter`) are raised without fallback. The tokens of an
+  empty answer are still counted, in the usage of the answer finally used (or
+  of the error) and in the usage records. A model whose provider is not configured is
   refused at startup. Routes, circuit breakers and the answer cache are
   described under [Enterprise infrastructure](#enterprise-infrastructure-phase-6).
 - Each call logs model, latency and token counts. `ChatResponse.usage` carries
@@ -879,7 +881,9 @@ placeholder Google documents for that case.
   only texts not in the cache are sent to the model, in input order.
 - Chat answers are cached only when `LLM_CACHE_TTL_SECONDS` is above 0, and
   only complete text answers: answers with tool calls, empty answers and
-  answers cut by a token limit are never stored.
+  answers cut by a token limit are never stored. A plan or review verdict that
+  is not valid is dropped from the cache (`ModelRouter.forget`), so the same
+  request asks a model again instead of replaying it.
 - Keys are SHA-256 hashes of the tenant, the kind of entry and the whole
   request (all messages, tools, parameters and the model chain for chat; the
   model and text for embeddings), under `CACHE_KEY_PREFIX`. Tenants never

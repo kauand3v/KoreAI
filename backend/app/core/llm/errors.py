@@ -7,9 +7,15 @@ one provider, while an invalid request would fail everywhere.
 
 from __future__ import annotations
 
+from .types import Usage
+
 
 class LLMError(Exception):
     """Base class for every error raised by the LLM layer."""
+
+    #: Tokens billed for answers that could not be used (empty answers before
+    #: this error), so that callers count them in run usage; 0 when none.
+    usage: Usage = Usage()
 
 
 class ConfigurationError(LLMError):
@@ -50,8 +56,10 @@ class ProviderResponseError(ProviderError):
 class AllModelsFailedError(LLMError):
     """Every model in the primary + fallback chain failed."""
 
-    def __init__(self, errors: list[tuple[str, ProviderError]]):
+    def __init__(self, errors: list[tuple[str, ProviderError]], usage: Usage | None = None):
         self.errors = errors
+        if usage is not None:
+            self.usage = usage
         detail = "; ".join(f"{model}: {err}" for model, err in errors)
         super().__init__(f"all models failed: {detail}")
 

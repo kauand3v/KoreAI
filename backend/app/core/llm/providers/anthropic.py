@@ -18,7 +18,7 @@ from typing import Any
 
 import httpx
 
-from ..base import HTTPProvider
+from ..base import HTTPProvider, usage_object
 from ..errors import ConfigurationError, InvalidRequestError, ProviderResponseError
 from ..types import ChatRequest, ChatResponse, Message, ToolCall, Usage
 
@@ -106,7 +106,7 @@ class AnthropicProvider(HTTPProvider):
                     raise ProviderResponseError(self.name, "malformed tool_use block") from exc
             # Other block types (e.g. thinking) carry nothing the platform uses.
 
-        usage = data.get("usage") or {}
+        usage = usage_object(self.name, data.get("usage"))
         return ChatResponse(
             content="".join(texts),
             tool_calls=calls,

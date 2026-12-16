@@ -112,7 +112,7 @@ class LLMAgent(Agent):
         try:
             return await self._client.chat(request, self._model)
         except LLMError as exc:
-            raise AgentError(self.name, f"LLM call failed: {exc}", usage=spent) from exc
+            raise AgentError(self.name, f"LLM call failed: {exc}", usage=spent + exc.usage) from exc
 
     async def _converse(self, task: AgentTask, request: ChatRequest) -> tuple[ChatResponse, Usage]:
         toolbox = self.toolbox

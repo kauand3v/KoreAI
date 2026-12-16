@@ -31,6 +31,8 @@ def test_round_trip_and_expiry(prefix):
             cache = Cache(backend, "it", 0.3, prefix=prefix)
             await cache.set_many({"a": {"v": 1}, "b": [0.5, 1.5]})
             assert await cache.get_many(["a", "b", "c"]) == [{"v": 1}, [0.5, 1.5], None]
+            await cache.delete("b")
+            assert await cache.get("b") is None
             await asyncio.sleep(0.5)
             assert await cache.get("a") is None
         finally:

@@ -1,10 +1,12 @@
 """Caching of chat answers (model router) and embeddings (embedder)."""
 
 import asyncio
+import json
 from collections.abc import Sequence
 
 import pytest
 
+from app.agents import AgentError, ReviewerAgent
 from app.core.cache import Cache, CacheBackend, CacheError, MemoryCache
 from app.core.llm import (
     AllModelsFailedError,
@@ -22,6 +24,7 @@ from app.core.llm import (
 )
 from app.observability.tracing import Trace, use_trace
 from app.observability.usage import use_usage_scope
+from app.orchestration import Planner, PlanningError
 
 
 class Counting(LLMProvider):
@@ -174,6 +177,9 @@ class DownBackend(CacheBackend):
     async def set_many(self, items, ttl_seconds):
         raise CacheError("connection refused")
 
+    async def delete_many(self, keys):
+        raise CacheError("connection refused")
+
     async def ping(self):
         raise CacheError("connection refused")
 
@@ -268,3 +274,67 @@ def test_embedder_works_when_the_cache_is_down():
     provider = Embeddings()
     embedder = Embedder(provider, "m", cache=Cache(DownBackend(), "embedding", 60))
     assert asyncio.run(embedder.embed(["x", "yy"])).vectors == [[1.0, 1.0], [2.0, 1.0]]
+
+
+# Answers found unusable are forgotten
+
+
+class Scripted(LLMProvider):
+    name = "ollama"
+
+    def __init__(self, *replies: str):
+        self.replies = list(replies)
+        self.calls = 0
+
+    async def chat(self, request: ChatRequest, model: str) -> ChatResponse:
+        self.calls += 1
+        return ChatResponse(
+            content=self.replies.pop(0), provider="ollama", model=model, finish_reason="stop"
+        )
+
+
+def test_a_forgotten_answer_is_asked_again():
+    provider = Counting()
+    router = router_with(provider, memory_cache(), routes={"planner": ["ollama/m"]})
+    planner = router.for_route("planner")
+
+    async def scenario():
+        await planner.chat(ask())
+        await planner.chat(ask())  # cached
+        await planner.forget(ask())
+        await planner.chat(ask())
+
+    asyncio.run(scenario())
+    assert provider.calls == 2
+
+
+def test_forgetting_without_a_cache_does_nothing():
+    asyncio.run(router_with(Counting(), None).forget(ask()))
+
+
+def test_an_invalid_plan_is_not_replayed_from_the_cache():
+    plan = json.dumps(
+        {"tasks": [{"id": "a", "agent": "analyst", "instruction": "Analyse", "depends_on": []}]}
+    )
+    provider = Scripted("not json", "still not json", plan, plan)
+    planner = Planner(router_with(provider, memory_cache()))
+    agents = [("analyst", "Analyses data.")]
+
+    with pytest.raises(PlanningError):
+        asyncio.run(planner.plan("o", agents, max_tasks=4))
+    # The same objective asks the model again instead of replaying both
+    # invalid answers.
+    result, _ = asyncio.run(planner.plan("o", agents, max_tasks=4))
+    assert [task.id for task in result.tasks] == ["a"]
+    assert provider.calls == 3
+
+
+def test_an_invalid_verdict_is_not_replayed_from_the_cache():
+    verdict = json.dumps({"approved": True, "summary": "Complete.", "issues": []})
+    provider = Scripted("looks good to me", verdict)
+    reviewer = ReviewerAgent(router_with(provider, memory_cache()))
+
+    with pytest.raises(AgentError, match="invalid verdict"):
+        asyncio.run(reviewer.review("o", "r"))
+    assert asyncio.run(reviewer.review("o", "r")).verdict.approved
+    assert provider.calls == 2

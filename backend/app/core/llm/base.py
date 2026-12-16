@@ -17,6 +17,19 @@ from .errors import (
 from .types import ChatRequest, ChatResponse
 
 
+def usage_object(provider: str, value: Any) -> dict[str, Any]:
+    """A provider's token usage object, ``{}`` when the answer has none.
+
+    Anything else than an object is an unusable answer, so the router tries
+    the next model instead of failing on it.
+    """
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ProviderResponseError(provider, "usage is not an object")
+    return value
+
+
 class LLMProvider(ABC):
     """A backend able to run chat completions for one or more models.
 

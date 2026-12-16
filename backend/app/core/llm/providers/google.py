@@ -23,7 +23,7 @@ from urllib.parse import quote
 
 import httpx
 
-from ..base import HTTPProvider
+from ..base import HTTPProvider, usage_object
 from ..errors import (
     AuthenticationError,
     ConfigurationError,
@@ -160,7 +160,7 @@ class GoogleProvider(HTTPProvider):
         # Any other empty answer is returned as is: the router counts it as
         # this model failing and tries the next one.
 
-        usage = data.get("usageMetadata") or {}
+        usage = usage_object(self.name, data.get("usageMetadata"))
         return ChatResponse(
             content="".join(texts),
             tool_calls=calls,
