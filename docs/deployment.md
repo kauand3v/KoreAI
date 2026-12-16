@@ -171,10 +171,18 @@ start, like after any restart.
 
 ## Rotating a secret
 
-Write the new value to its file and recreate the services that read it:
-`docker compose -f docker-compose.prod.yml up -d --force-recreate backend`
-(add `redis` for the Redis password, after updating both `redis_password` and
-`redis_url`). Secrets are read at startup.
+Write the new value to its file (with the same permissions, see
+[secrets/README.md](../infrastructure/compose/secrets/README.md)) and recreate
+the services that read it, as secrets are read at startup:
+
+| Secret | Command |
+| --- | --- |
+| a provider key, `metrics_token`, Slack secrets | `docker compose -f docker-compose.prod.yml up -d --force-recreate backend` |
+| `redis_password` (update `redis_url` too) | `docker compose -f docker-compose.prod.yml up -d --force-recreate redis backend` |
+| `qdrant_api_key` | `docker compose -f docker-compose.prod.yml --profile knowledge up -d --force-recreate qdrant backend` |
+
+Qdrant reads its API key only when it starts: recreating the backend alone
+would leave the old key valid and the backend unable to reach it.
 
 ## Monitoring
 

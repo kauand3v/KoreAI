@@ -213,6 +213,8 @@ def test_http_errors_map_to_provider_errors(status, error):
         # Usage that is not an object: an unusable answer, so the router falls back.
         {"content": [{"type": "text", "text": "hi"}], "usage": [12, 5]},
         {"content": [{"type": "text", "text": "hi"}], "usage": "12"},
+        {"content": [{"type": "text", "text": "hi"}], "usage": {"input_tokens": "12"}},
+        {"content": [{"type": "text", "text": "hi"}], "usage": {"output_tokens": -1}},
     ],
 )
 def test_malformed_answers_are_response_errors(payload):
@@ -254,3 +256,4 @@ def test_a_refusal_is_an_invalid_request(request_, content, details):
         asyncio.run(provider(handler).chat(request_, "claude-test"))
     assert not caught.value.retryable
     assert str(details["category"]) in str(caught.value)
+    assert caught.value.usage.total_tokens == 17  # billed: counted by the router

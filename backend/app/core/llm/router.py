@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Protocol
 
 from app.core.cache import Cache, cache_key
@@ -125,12 +125,16 @@ class ModelRouter:
         cache: Cache | None = None,
         metrics: LLMCallObserver | None = None,
         usage: UsageRecorder | None = None,
+        may_cache: Callable[[str], bool] | None = None,
     ):
         self.registry = registry
         self.metrics = metrics
         self.usage = usage
         self.breakers = breakers
         self.cache = cache
+        #: A last check on an answer's text before it is stored (the app
+        #: passes the Guardian's output rules, so blocked text is never cached).
+        self.may_cache = may_cache
         self.default_model = _as_ref(default_model)
         self.fallback_models = [_as_ref(m) for m in fallback_models]
         self.routes: dict[str, list[ModelRef]] = {}
@@ -178,7 +182,11 @@ class ModelRouter:
             if cached is not None:
                 return cached
         response = await self._call_chain(request, chain, route)
-        if key is not None and _cacheable(response):
+        if (
+            key is not None
+            and _cacheable(response)
+            and (self.may_cache is None or self.may_cache(response.content))
+        ):
             await self.cache.set(key, response.model_dump(mode="json"))  # type: ignore[union-attr]
         return response
 
@@ -238,17 +246,21 @@ class ModelRouter:
                     response = await provider.chat(request, ref.model)
                     if not response.tool_calls and not response.content.strip():
                         # No text and no tool call: this model failed the
-                        # request (refusals are raised by the adapters). Its
-                        # tokens are still billed, then the next model is tried.
-                        self._record_usage(
-                            ref, response.usage.prompt_tokens, response.usage.completion_tokens
-                        )
-                        wasted = wasted + response.usage
-                        raise ProviderResponseError(
+                        # request (refusals are raised by the adapters), and
+                        # the next model is tried.
+                        empty = ProviderResponseError(
                             ref.provider,
                             f"empty answer from {ref} (finish reason {response.finish_reason})",
                         )
+                        empty.usage = response.usage
+                        raise empty
                 except ProviderError as exc:
+                    if exc.usage.total_tokens:
+                        # Billed although unusable (an empty answer, a refusal).
+                        self._record_usage(
+                            ref, exc.usage.prompt_tokens, exc.usage.completion_tokens
+                        )
+                        wasted = wasted + exc.usage
                     elapsed = time.perf_counter() - started
                     attempt_span.fail(str(exc))
                     attempt_span.set(retryable=exc.retryable)
@@ -266,8 +278,7 @@ class ModelRouter:
                         else:
                             self.breakers.release(ref, ticket)
                     if not exc.retryable:
-                        if wasted.total_tokens:
-                            exc.usage = wasted
+                        exc.usage = wasted
                         raise
                     errors.append((str(ref), exc))
                     continue

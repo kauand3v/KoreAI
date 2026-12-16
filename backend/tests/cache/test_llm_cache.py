@@ -338,3 +338,15 @@ def test_an_invalid_verdict_is_not_replayed_from_the_cache():
         asyncio.run(reviewer.review("o", "r"))
     assert asyncio.run(reviewer.review("o", "r")).verdict.approved
     assert provider.calls == 2
+
+
+def test_answers_refused_by_the_cache_guard_are_not_stored():
+    provider = Counting()
+    router = router_with(provider, memory_cache(), may_cache=lambda text: "answer" not in text)
+
+    async def scenario():
+        await router.chat(ask())
+        await router.chat(ask())
+
+    asyncio.run(scenario())
+    assert provider.calls == 2

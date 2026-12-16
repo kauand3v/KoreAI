@@ -12,6 +12,8 @@ Typical use::
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 from app.core.cache import Cache
 
 from .base import LLMProvider
@@ -88,9 +90,15 @@ def build_registry(settings: LLMSettings) -> ProviderRegistry:
     return registry
 
 
-def build_router(settings: LLMSettings, *, cache: Cache | None = None) -> ModelRouter:
+def build_router(
+    settings: LLMSettings,
+    *,
+    cache: Cache | None = None,
+    may_cache: Callable[[str], bool] | None = None,
+) -> ModelRouter:
     """The router for ``settings``: routes, fallback chain and circuit breakers
-    (unless ``LLM_CIRCUIT_FAILURES=0``); ``cache`` caches final answers."""
+    (unless ``LLM_CIRCUIT_FAILURES=0``); ``cache`` caches final answers whose
+    text ``may_cache`` accepts."""
     breakers = (
         CircuitBreakers(
             settings.circuit_failures,
@@ -107,6 +115,7 @@ def build_router(settings: LLMSettings, *, cache: Cache | None = None) -> ModelR
         routes=settings.routes,
         breakers=breakers,
         cache=cache,
+        may_cache=may_cache,
     )
 
 

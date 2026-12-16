@@ -115,7 +115,14 @@ def default_services(settings: Settings, metrics: Metrics | None = None) -> Serv
             return None
         return Cache(cache_backend, name, ttl, prefix=cache_settings.key_prefix, observer=metrics)
 
-    router = build_router(llm_settings, cache=cache_for("llm", cache_settings.llm_ttl_seconds))
+    guardian = GuardianAgent(GuardianPolicy.from_env())
+    # Answers the Guardian would block are never cached (it checks task
+    # outputs only after the model answered).
+    router = build_router(
+        llm_settings,
+        cache=cache_for("llm", cache_settings.llm_ttl_seconds),
+        may_cache=lambda text: not guardian.check_output(text),
+    )
     router.metrics = metrics
     if router.breakers is not None and metrics is not None:
 
@@ -160,7 +167,6 @@ def default_services(settings: Settings, metrics: Metrics | None = None) -> Serv
         )
         knowledge_service.recover()
 
-    guardian = GuardianAgent(GuardianPolicy.from_env())
     slack_client = (
         SlackClient(
             slack_settings.bot_token.get_secret_value(), timeout=slack_settings.timeout_seconds

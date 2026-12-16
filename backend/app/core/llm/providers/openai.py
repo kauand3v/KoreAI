@@ -11,9 +11,9 @@ from typing import Any
 
 import httpx
 
-from ..base import HTTPProvider, usage_object
+from ..base import HTTPProvider, refusal, token_count, usage_object
 from ..embeddings import EmbeddingProvider, EmbeddingResponse, check_vectors
-from ..errors import ConfigurationError, InvalidRequestError, ProviderResponseError
+from ..errors import ConfigurationError, ProviderResponseError
 from ..types import ChatRequest, ChatResponse, Message, ToolCall, Usage
 
 DEFAULT_OPENAI_URL = "https://api.openai.com/v1"
@@ -55,16 +55,24 @@ class OpenAIProvider(HTTPProvider, EmbeddingProvider):
 
         data = await self._post_json("/chat/completions", payload)
 
+        counts = usage_object(self.name, data.get("usage"))
+        usage = Usage(
+            prompt_tokens=token_count(self.name, counts.get("prompt_tokens")),
+            completion_tokens=token_count(self.name, counts.get("completion_tokens")),
+        )
         try:
             choice = data["choices"][0]
             message = choice["message"]
             content = message["content"]
         except (KeyError, IndexError, TypeError) as exc:
             raise ProviderResponseError(self.name, "response has no choices[0].message") from exc
+        # An explicit refusal (with a null content), or content withheld by
+        # the provider's filter: final for this request, like the other
+        # providers' refusals.
+        if message.get("refusal"):
+            raise refusal(self.name, "request refused by the model", usage)
         if choice.get("finish_reason") == "content_filter":
-            # Content withheld by the provider's filter: final for this
-            # request, like the other providers' refusals.
-            raise InvalidRequestError(self.name, "answer withheld (finish reason content_filter)")
+            raise refusal(self.name, "answer withheld (finish reason content_filter)", usage)
         tool_calls = self._tool_calls(message)
         # The content is null when the model only calls tools.
         if content is None and tool_calls:
@@ -72,16 +80,12 @@ class OpenAIProvider(HTTPProvider, EmbeddingProvider):
         if not isinstance(content, str):
             raise ProviderResponseError(self.name, "choices[0].message.content is not text")
 
-        usage = usage_object(self.name, data.get("usage"))
         return ChatResponse(
             content=content,
             tool_calls=tool_calls,
             provider=self.name,
             model=data.get("model") or model,
-            usage=Usage(
-                prompt_tokens=usage.get("prompt_tokens") or 0,
-                completion_tokens=usage.get("completion_tokens") or 0,
-            ),
+            usage=usage,
             finish_reason=choice.get("finish_reason"),
         )
 
@@ -110,12 +114,12 @@ class OpenAIProvider(HTTPProvider, EmbeddingProvider):
             vectors = [i["embedding"] for i in sorted(items, key=lambda i: i["index"])]
         except (KeyError, TypeError) as exc:
             raise ProviderResponseError(self.name, "data items need index and embedding") from exc
-        usage = usage_object(self.name, data.get("usage"))
+        counts = usage_object(self.name, data.get("usage"))
         return EmbeddingResponse(
             vectors=check_vectors(self.name, vectors, len(texts)),
             provider=self.name,
             model=data.get("model") or model,
-            usage=Usage(prompt_tokens=usage.get("prompt_tokens") or 0),
+            usage=Usage(prompt_tokens=token_count(self.name, counts.get("prompt_tokens"))),
         )
 
 

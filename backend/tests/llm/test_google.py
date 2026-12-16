@@ -293,6 +293,7 @@ def test_a_blocked_prompt_is_refused_as_an_invalid_request():
     with pytest.raises(InvalidRequestError, match="prompt blocked: SAFETY") as caught:
         asyncio.run(provider(handler).chat(ask(), "m"))
     assert not caught.value.retryable
+    assert caught.value.usage.prompt_tokens == 0  # no usage reported here
 
 
 def test_no_candidates_without_a_block_reason_is_a_response_error():
@@ -308,8 +309,10 @@ def test_an_empty_answer_refused_for_its_content_is_an_invalid_request(finish):
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json=answer([], finish=finish))
 
-    with pytest.raises(InvalidRequestError, match=finish):
+    with pytest.raises(InvalidRequestError, match=finish) as caught:
         asyncio.run(provider(handler).chat(ask(), "m"))
+    # Billed (9 prompt, 4 answer and 2 thinking tokens): counted by the router.
+    assert caught.value.usage.total_tokens == 15
 
 
 @pytest.mark.parametrize("finish", ["STOP", None, "MAX_TOKENS", "OTHER", "MALFORMED_FUNCTION_CALL"])
@@ -346,6 +349,8 @@ def test_an_empty_gemini_answer_falls_back_to_the_next_model():
         {"candidates": [{"content": {"parts": [{"functionCall": {"args": {}}}]}}]},
         # Usage that is not an object: an unusable answer, so the router falls back.
         answer([{"text": "hi"}], usageMetadata=[9, 4]),
+        answer([{"text": "hi"}], usageMetadata={"promptTokenCount": "9"}),
+        answer([{"text": "hi"}], usageMetadata={"thoughtsTokenCount": True}),
     ],
 )
 def test_malformed_answers_are_response_errors(payload):

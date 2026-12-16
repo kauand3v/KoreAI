@@ -9,12 +9,13 @@ from typing import Any
 import httpx
 
 from .errors import (
+    InvalidRequestError,
     ProviderError,
     ProviderResponseError,
     ProviderUnavailableError,
     error_for_status,
 )
-from .types import ChatRequest, ChatResponse
+from .types import ChatRequest, ChatResponse, Usage
 
 
 def usage_object(provider: str, value: Any) -> dict[str, Any]:
@@ -28,6 +29,24 @@ def usage_object(provider: str, value: Any) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise ProviderResponseError(provider, "usage is not an object")
     return value
+
+
+def token_count(provider: str, value: Any) -> int:
+    """A token count from a usage object: 0 when missing; anything else than
+    a non-negative integer is an unusable answer (the router falls back)."""
+    if value is None:
+        return 0
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ProviderResponseError(provider, "a token count is not a non-negative integer")
+    return value
+
+
+def refusal(provider: str, message: str, usage: Usage) -> InvalidRequestError:
+    """The error for a request refused for its content: final (no fallback,
+    not counted by the circuit breaker), with the tokens it was billed."""
+    error = InvalidRequestError(provider, message)
+    error.usage = usage
+    return error
 
 
 class LLMProvider(ABC):

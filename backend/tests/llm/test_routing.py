@@ -390,6 +390,22 @@ def test_tokens_of_an_empty_answer_count_in_the_answer_used(request_):
     assert meter.calls == [("openai", "m", 7, 3), ("ollama", "m", 7, 3)]
 
 
+def test_tokens_billed_for_a_refusal_are_recorded_and_kept(request_):
+    refused = InvalidRequestError("openai", "refused")
+    refused.usage = Usage(prompt_tokens=5)
+    meter = Meter()
+    router = ModelRouter(
+        ProviderRegistry([Empty("ollama"), Flaky("openai", error=refused)]),
+        "ollama/m",
+        ["openai/m"],
+        usage=meter,
+    )
+    with pytest.raises(InvalidRequestError) as caught:
+        asyncio.run(router.chat(request_))
+    assert meter.calls == [("ollama", "m", 7, 3), ("openai", "m", 5, 0)]
+    assert caught.value.usage == Usage(prompt_tokens=12, completion_tokens=3)
+
+
 def test_an_error_after_an_empty_answer_carries_its_tokens(request_):
     refusing = Flaky("ollama", error=InvalidRequestError("ollama", "refused"))
     router = ModelRouter(ProviderRegistry([Empty("openai"), refusing]), "openai/m", ["ollama/m"])

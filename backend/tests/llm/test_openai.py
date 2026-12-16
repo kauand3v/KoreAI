@@ -127,6 +127,38 @@ def test_content_withheld_by_the_filter_is_an_invalid_request(request_, content)
     assert not caught.value.retryable
 
 
+def test_an_explicit_refusal_is_an_invalid_request(request_):
+    body = {
+        "choices": [
+            {
+                "message": {"role": "assistant", "content": None, "refusal": "I can't help."},
+                "finish_reason": "stop",
+            }
+        ],
+        "usage": {"prompt_tokens": 8, "completion_tokens": 4},
+    }
+    provider = OpenAIProvider(
+        "sk-test", client=mock_client(lambda r: httpx.Response(200, json=body))
+    )
+    with pytest.raises(InvalidRequestError, match="refused") as caught:
+        asyncio.run(provider.chat(request_, "m"))
+    assert not caught.value.retryable
+    assert caught.value.usage.total_tokens == 12
+
+
+@pytest.mark.parametrize("count", ["12", 1.5, -3, True])
+def test_a_token_count_that_is_not_a_count_is_a_response_error(request_, count):
+    body = {
+        "choices": [{"message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": count},
+    }
+    provider = OpenAIProvider(
+        "sk-test", client=mock_client(lambda r: httpx.Response(200, json=body))
+    )
+    with pytest.raises(ProviderResponseError, match="token count"):
+        asyncio.run(provider.chat(request_, "m"))
+
+
 def test_usage_that_is_not_an_object_is_a_response_error(request_):
     # An unusable answer: the router falls back instead of failing on it.
     body = {

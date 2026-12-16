@@ -18,7 +18,7 @@ from typing import Any
 
 import httpx
 
-from ..base import HTTPProvider, usage_object
+from ..base import HTTPProvider, refusal, token_count, usage_object
 from ..errors import ConfigurationError, InvalidRequestError, ProviderResponseError
 from ..types import ChatRequest, ChatResponse, Message, ToolCall, Usage
 
@@ -78,13 +78,18 @@ class AnthropicProvider(HTTPProvider):
 
         data = await self._post_json("/messages", payload)
 
+        counts = usage_object(self.name, data.get("usage"))
+        usage = Usage(
+            prompt_tokens=token_count(self.name, counts.get("input_tokens")),
+            completion_tokens=token_count(self.name, counts.get("output_tokens")),
+        )
         if data.get("stop_reason") == "refusal":
             # Declined for its content (any text is partial, not an answer):
             # the request's problem, so not retried with another model nor
             # counted by the circuit breaker, as for Gemini's refusals.
             details = data.get("stop_details")
             category = details.get("category") if isinstance(details, dict) else None
-            raise InvalidRequestError(self.name, f"request refused (category {category})")
+            raise refusal(self.name, f"request refused (category {category})", usage)
 
         blocks = data.get("content")
         if not isinstance(blocks, list):
@@ -106,16 +111,12 @@ class AnthropicProvider(HTTPProvider):
                     raise ProviderResponseError(self.name, "malformed tool_use block") from exc
             # Other block types (e.g. thinking) carry nothing the platform uses.
 
-        usage = usage_object(self.name, data.get("usage"))
         return ChatResponse(
             content="".join(texts),
             tool_calls=calls,
             provider=self.name,
             model=data.get("model") or model,
-            usage=Usage(
-                prompt_tokens=usage.get("input_tokens") or 0,
-                completion_tokens=usage.get("output_tokens") or 0,
-            ),
+            usage=usage,
             finish_reason=data.get("stop_reason"),
         )
 

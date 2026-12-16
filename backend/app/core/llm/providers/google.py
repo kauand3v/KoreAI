@@ -23,7 +23,7 @@ from urllib.parse import quote
 
 import httpx
 
-from ..base import HTTPProvider, usage_object
+from ..base import HTTPProvider, refusal, token_count, usage_object
 from ..errors import (
     AuthenticationError,
     ConfigurationError,
@@ -114,6 +114,13 @@ class GoogleProvider(HTTPProvider):
         name = model.removeprefix("models/")
         data = await self._post_json(f"/models/{quote(name, safe='-._')}:generateContent", payload)
 
+        counts = usage_object(self.name, data.get("usageMetadata"))
+        usage = Usage(
+            prompt_tokens=token_count(self.name, counts.get("promptTokenCount")),
+            # Thinking tokens are billed as output tokens.
+            completion_tokens=token_count(self.name, counts.get("candidatesTokenCount"))
+            + token_count(self.name, counts.get("thoughtsTokenCount")),
+        )
         candidates = data.get("candidates")
         if not isinstance(candidates, list) or not candidates:
             feedback = data.get("promptFeedback") or {}
@@ -121,7 +128,7 @@ class GoogleProvider(HTTPProvider):
             if reason:
                 # A refusal of this prompt, not a sign that the model is down:
                 # not retried elsewhere and not counted by its circuit breaker.
-                raise InvalidRequestError(self.name, f"prompt blocked: {reason}")
+                raise refusal(self.name, f"prompt blocked: {reason}", usage)
             raise ProviderResponseError(self.name, "response has no candidates")
         candidate = candidates[0]
         if not isinstance(candidate, dict):
@@ -156,22 +163,16 @@ class GoogleProvider(HTTPProvider):
                 texts.append(part["text"])
         finish = candidate.get("finishReason")
         if not texts and not calls and finish in REFUSAL_REASONS:
-            raise InvalidRequestError(self.name, f"no answer (finish reason {finish})")
+            raise refusal(self.name, f"no answer (finish reason {finish})", usage)
         # Any other empty answer is returned as is: the router counts it as
         # this model failing and tries the next one.
 
-        usage = usage_object(self.name, data.get("usageMetadata"))
         return ChatResponse(
             content="".join(texts),
             tool_calls=calls,
             provider=self.name,
             model=data.get("modelVersion") or name,
-            usage=Usage(
-                prompt_tokens=usage.get("promptTokenCount") or 0,
-                # Thinking tokens are billed as output tokens.
-                completion_tokens=(usage.get("candidatesTokenCount") or 0)
-                + (usage.get("thoughtsTokenCount") or 0),
-            ),
+            usage=usage,
             finish_reason=candidate.get("finishReason"),
         )
 

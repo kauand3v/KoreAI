@@ -78,6 +78,19 @@ def test_defaults_have_breakers_no_cache_and_a_database_check(tmp_path):
     asyncio.run(services.close())
 
 
+def test_answers_the_guardian_blocks_are_never_cached(tmp_path, monkeypatch):
+    monkeypatch.setenv("CACHE_BACKEND", "memory")
+    monkeypatch.setenv("LLM_CACHE_TTL_SECONDS", "60")
+    services = default_services(settings(tmp_path))
+    router = services.orchestrator.planner._client.router
+    assert router.cache is not None
+    # The Guardian fails a task whose output holds a credential; such an
+    # answer must not be stored in the cache either.
+    assert router.may_cache("The summary is ready.")
+    assert not router.may_cache("Use key AKIAIOSFODNN7EXAMPLE to deploy.")
+    asyncio.run(services.close())
+
+
 def test_the_database_check_reads_the_file_without_blocking_the_event_loop(tmp_path):
     services = default_services(settings(tmp_path))
     db = services.api_keys._db
