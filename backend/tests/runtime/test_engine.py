@@ -7,6 +7,7 @@ from app.agents import AgentRegistry, AgentTask, ReviewerAgent
 from app.orchestration import (
     OrchestrationSettings,
     Orchestrator,
+    Plan,
     Planner,
     RunStatus,
     TaskStatus,
@@ -269,3 +270,79 @@ def test_end_to_end_with_built_in_agents_and_mocked_llm():
     assert run.review.verdict.approved
     assert len(client.requests) == 4
     assert orch.agents.names() == ["analyst", "creative", "developer", "researcher"]
+
+
+def test_concurrency_limit_is_shared_by_concurrent_runs():
+    running = 0
+    peak = 0
+
+    async def track(task: AgentTask) -> str:
+        nonlocal running, peak
+        running += 1
+        peak = max(peak, running)
+        await asyncio.sleep(0.01)
+        running -= 1
+        return "x"
+
+    orch = orchestrator([FakeAgent("analyst", track)], review_results=False, max_parallel_agents=2)
+
+    async def main():
+        return await asyncio.gather(*(orch.run(f"o{i}", agent="analyst") for i in range(4)))
+
+    runs = asyncio.run(main())
+
+    assert all(r.status is RunStatus.COMPLETED for r in runs)
+    assert peak == 2
+
+
+def test_concurrent_runs_keep_their_own_planning_usage():
+    from app.core.llm import Usage
+
+    class SlowPlanner(Planner):
+        async def plan(self, objective, agents, *, max_tasks):
+            await asyncio.sleep(0.01 if objective == "first" else 0)
+            tokens = 100 if objective == "first" else 1
+            return Plan.single("analyst", objective), Usage(prompt_tokens=tokens)
+
+    orch = Orchestrator(
+        AgentRegistry([FakeAgent("analyst")]),
+        SlowPlanner(ScriptedClient()),
+        settings=OrchestrationSettings(review_results=False),
+    )
+
+    async def main():
+        return await asyncio.gather(orch.run("first"), orch.run("second"))
+
+    first, second = asyncio.run(main())
+
+    assert first.planning_usage.prompt_tokens == 100
+    assert second.planning_usage.prompt_tokens == 1
+
+
+def test_cancelled_run_is_marked_failed_in_the_store():
+    started = asyncio.Event()
+
+    async def hang(task: AgentTask) -> str:
+        started.set()
+        await asyncio.sleep(10)
+        return "never"
+
+    orch = orchestrator(
+        [FakeAgent("analyst", hang), FakeAgent("creative")],
+        planner_replies=[plan_json(("a", "analyst", []), ("c", "creative", ["a"]))],
+    )
+
+    async def main():
+        job = asyncio.create_task(orch.run("o"))
+        await started.wait()
+        job.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await job
+
+    asyncio.run(main())
+
+    (run,) = orch.store.list()
+    assert run.status is RunStatus.FAILED
+    assert run.error == "cancelled"
+    assert run.task("a").status is TaskStatus.FAILED
+    assert run.task("c").status is TaskStatus.SKIPPED

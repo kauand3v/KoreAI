@@ -24,11 +24,15 @@ class StructuredOutputError(ValueError):
 
 def parse_json_object(text: str, model: type[T]) -> T:
     """Extract a JSON object from ``text`` and validate it as ``model``."""
-    candidate = _extract(text)
     try:
-        data = json.loads(candidate)
-    except json.JSONDecodeError as exc:
-        raise StructuredOutputError(f"answer is not valid JSON: {exc.msg}") from exc
+        # A plain JSON answer is parsed as is, so fences or braces inside its
+        # strings are not mistaken for wrappers.
+        data = json.loads(text.strip())
+    except json.JSONDecodeError:
+        try:
+            data = json.loads(_extract(text))
+        except json.JSONDecodeError as exc:
+            raise StructuredOutputError(f"answer is not valid JSON: {exc.msg}") from exc
     if not isinstance(data, dict):
         raise StructuredOutputError("answer JSON is not an object")
     try:

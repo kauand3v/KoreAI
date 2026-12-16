@@ -93,3 +93,23 @@ def test_store_lists_recent_first_and_evicts_oldest():
     assert store.list() == [runs[1], runs[2]]
     with pytest.raises(ValueError):
         InMemoryRunStore(max_runs=0)
+
+
+def test_cancel_finishes_unfinished_work_and_ignores_finished_runs():
+    run = Run(objective="o")
+    run.start(
+        Plan(
+            tasks=[
+                {"id": "a", "agent": "x", "instruction": "i"},
+                {"id": "b", "agent": "x", "instruction": "i"},
+            ]
+        )
+    )
+    run.task("a").start()
+
+    run.cancel()
+
+    assert run.status is RunStatus.FAILED and run.error == "cancelled"
+    assert run.task("a").status is TaskStatus.FAILED
+    assert run.task("b").status is TaskStatus.SKIPPED
+    run.cancel()  # already finished: no error

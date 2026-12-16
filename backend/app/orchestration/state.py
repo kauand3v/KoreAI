@@ -166,6 +166,17 @@ class Run(BaseModel):
             self.output = output
         self.finished_at = _now()
 
+    def cancel(self) -> None:
+        """Mark an unfinished run and its unfinished tasks as cancelled (failed)."""
+        if self.status in (RunStatus.COMPLETED, RunStatus.FAILED):
+            return
+        for task in self.tasks:
+            if task.status is TaskStatus.RUNNING:
+                task.fail("cancelled")
+            elif task.status is TaskStatus.PENDING:
+                task.skip("cancelled")
+        self.fail("cancelled")
+
 
 class InMemoryRunStore:
     """Keeps runs in process memory, dropping the oldest beyond ``max_runs``."""

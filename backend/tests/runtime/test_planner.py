@@ -24,7 +24,7 @@ def test_returns_validated_plan_and_prompts_with_agents():
     client = ScriptedClient([VALID])
     planner = Planner(client, model="openai/gpt-4o-mini")
 
-    plan = asyncio.run(planner.plan("Report on Q2", AGENTS, max_tasks=4))
+    plan, usage = asyncio.run(planner.plan("Report on Q2", AGENTS, max_tasks=4))
 
     assert [t.id for t in plan.tasks] == ["analyse", "write"]
     request, model = client.requests[0]
@@ -34,7 +34,7 @@ def test_returns_validated_plan_and_prompts_with_agents():
     assert "- creative: Writes text." in system
     assert "at most 4 tasks" in system
     assert "Report on Q2" in request.messages[1].content
-    assert planner.last_usage.total_tokens == 15
+    assert usage.total_tokens == 15
 
 
 def test_retries_once_with_the_validation_error():
@@ -42,21 +42,22 @@ def test_retries_once_with_the_validation_error():
     client = ScriptedClient([bad, VALID])
     planner = Planner(client)
 
-    plan = asyncio.run(planner.plan("o", AGENTS, max_tasks=4))
+    plan, usage = asyncio.run(planner.plan("o", AGENTS, max_tasks=4))
 
     assert len(plan.tasks) == 2
     retry = client.requests[1][0].messages
     assert retry[-2].role == "assistant" and retry[-2].content == bad
     assert "unknown agent 'browser'" in retry[-1].content
-    assert planner.last_usage.total_tokens == 30  # both attempts are counted
+    assert usage.total_tokens == 30  # both attempts are counted
 
 
 def test_gives_up_after_max_attempts():
     client = ScriptedClient(["not json", "still not json"])
 
-    with pytest.raises(PlanningError, match="after 2 attempt"):
+    with pytest.raises(PlanningError, match="after 2 attempt") as info:
         asyncio.run(Planner(client).plan("o", AGENTS, max_tasks=4))
     assert len(client.requests) == 2
+    assert info.value.usage.total_tokens == 30
 
 
 def test_llm_failure_is_planning_error():

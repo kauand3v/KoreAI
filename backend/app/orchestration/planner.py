@@ -39,7 +39,14 @@ Answer with one JSON object and nothing else:
 
 
 class PlanningError(Exception):
-    """No valid plan could be produced for the objective."""
+    """No valid plan could be produced for the objective.
+
+    ``usage`` holds the tokens spent on the failed attempts.
+    """
+
+    def __init__(self, message: str, usage: Usage | None = None):
+        super().__init__(message)
+        self.usage = usage or Usage()
 
 
 class Planner:
@@ -57,13 +64,16 @@ class Planner:
         self._client = client
         self._model = model
         self._max_attempts = max_attempts
-        #: Token usage of the last :meth:`plan` call, all attempts included.
-        self.last_usage = Usage()
 
     async def plan(
         self, objective: str, agents: Sequence[tuple[str, str]], *, max_tasks: int
-    ) -> Plan:
-        """Plan ``objective`` using ``agents`` (``(name, description)`` pairs)."""
+    ) -> tuple[Plan, Usage]:
+        """Plan ``objective`` using ``agents`` (``(name, description)`` pairs).
+
+        Returns the plan and the tokens spent on it, all attempts included.
+        Usage is returned per call, not stored, so concurrent runs sharing one
+        planner never mix their counts.
+        """
         if not agents:
             raise PlanningError("no agents are available to plan with")
         names = [name for name, _ in agents]
@@ -75,18 +85,17 @@ class Planner:
             Message(role="system", content=system),
             Message(role="user", content=f"Objective:\n{objective}"),
         ]
-        self.last_usage = Usage()
+        usage = Usage()
         last_error = ""
         for attempt in range(1, self._max_attempts + 1):
             request = ChatRequest(messages=messages, temperature=0.0)
             try:
                 response = await self._client.chat(request, self._model)
             except LLMError as exc:
-                raise PlanningError(f"LLM call failed: {exc}") from exc
-            self.last_usage = Usage(
-                prompt_tokens=self.last_usage.prompt_tokens + response.usage.prompt_tokens,
-                completion_tokens=self.last_usage.completion_tokens
-                + response.usage.completion_tokens,
+                raise PlanningError(f"LLM call failed: {exc}", usage) from exc
+            usage = Usage(
+                prompt_tokens=usage.prompt_tokens + response.usage.prompt_tokens,
+                completion_tokens=usage.completion_tokens + response.usage.completion_tokens,
             )
             try:
                 plan = parse_json_object(response.content, Plan)
@@ -105,5 +114,7 @@ class Planner:
                 ]
                 continue
             logger.info("plan ready tasks=%d attempt=%d", len(plan.tasks), attempt)
-            return plan
-        raise PlanningError(f"no valid plan after {self._max_attempts} attempt(s): {last_error}")
+            return plan, usage
+        raise PlanningError(
+            f"no valid plan after {self._max_attempts} attempt(s): {last_error}", usage
+        )

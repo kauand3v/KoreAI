@@ -55,12 +55,17 @@ class Orchestrator:
         self.settings = settings or OrchestrationSettings()
         self.reviewer = reviewer if self.settings.review_results else None
         self.store = store or InMemoryRunStore()
+        # One semaphore per orchestrator, so MAX_PARALLEL_AGENTS bounds the
+        # tasks of all runs in flight, not of each run separately.
+        self._slots = asyncio.Semaphore(self.settings.max_parallel_agents)
 
     async def run(self, objective: str, *, agent: str | None = None) -> Run:
         """Execute ``objective`` and return the finished run.
 
         Errors from planning, agents or the review are recorded on the run
-        (``status == "failed"``), not raised.
+        (``status == "failed"``), not raised. If the call is cancelled, the
+        stored run and its unfinished tasks are marked failed before the
+        cancellation propagates.
         """
         objective = objective.strip()
         if not objective:
@@ -68,10 +73,20 @@ class Orchestrator:
         run = Run(objective=objective)
         self.store.save(run)
         logger.info("run started run_id=%s mode=%s", run.id, "single" if agent else "planned")
+        try:
+            return await self._drive(run, agent)
+        except asyncio.CancelledError:
+            run.cancel()
+            logger.warning("run cancelled run_id=%s", run.id)
+            raise
 
+    async def _drive(self, run: Run, agent: str | None) -> Run:
+        objective = run.objective
         try:
             plan = await self._plan(run, agent)
         except (PlanningError, PlanValidationError) as exc:
+            if isinstance(exc, PlanningError):
+                run.planning_usage = exc.usage
             run.fail(f"planning failed: {exc}")
             logger.warning("run failed run_id=%s stage=planning error=%s", run.id, exc)
             return run
@@ -115,15 +130,12 @@ class Orchestrator:
             plan = Plan.single(agent, run.objective)
             plan.validate_for(self.agents.names(), max_tasks=self.settings.max_plan_tasks)
             return plan
-        try:
-            return await self.planner.plan(
-                run.objective, self.agents.describe(), max_tasks=self.settings.max_plan_tasks
-            )
-        finally:
-            run.planning_usage = self.planner.last_usage
+        plan, run.planning_usage = await self.planner.plan(
+            run.objective, self.agents.describe(), max_tasks=self.settings.max_plan_tasks
+        )
+        return plan
 
     async def _execute(self, run: Run) -> None:
-        semaphore = asyncio.Semaphore(self.settings.max_parallel_agents)
         done = {task.id: asyncio.Event() for task in run.tasks}
 
         async def execute(state: TaskState) -> None:
@@ -136,7 +148,7 @@ class Orchestrator:
                 if blocked:
                     state.skip(f"dependencies did not succeed: {', '.join(blocked)}")
                     return
-                async with semaphore:
+                async with self._slots:
                     await self._run_task(run, state)
             finally:
                 done[state.id].set()
