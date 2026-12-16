@@ -1,7 +1,7 @@
 """Tools and approval requests over HTTP.
 
 Mounted when ``TOOLS_ENABLED=true`` (which needs the runs API and uses its
-key).
+authentication).
 
 - ``GET /api/v1/tools``: the configured tools, their schemas, whether calls
   need approval and which agents may call them.
@@ -11,9 +11,10 @@ key).
   the tenant of the run that asked (``X-Tenant-ID``); other tenants' answer
   ``404``. A request that is no longer pending answers ``409``.
 
-Decisions made here are recorded as ``decided_by: "api"``: the API key is
-shared, so it does not identify a person (user authentication is Phase 5).
-Slack approvals record the Slack user.
+Decisions record who made them in ``decided_by``: the API key that decided
+(``key:<id>``, with ``AUTH_MODE=api_keys``) or ``shared-key`` (the shared
+key does not identify a person). Slack approvals record the Slack user.
+Every decision is also an audit event.
 """
 
 from __future__ import annotations
@@ -23,7 +24,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
 
-from app.api.deps import OptionalTenantId, get_tooling, require_api_key
+from app.api.deps import CurrentPrincipal, OptionalTenantId, authenticate, get_tooling
 from app.tools import (
     Approval,
     ApprovalConflictError,
@@ -33,7 +34,7 @@ from app.tools import (
     Tooling,
 )
 
-router = APIRouter(prefix="/api/v1", tags=["tools"], dependencies=[Depends(require_api_key)])
+router = APIRouter(prefix="/api/v1", tags=["tools"], dependencies=[Depends(authenticate)])
 
 
 class ToolInfo(BaseModel):
@@ -69,7 +70,7 @@ async def list_tools(tooling: Tooling = Depends(get_tooling)) -> list[ToolInfo]:
 
 @router.get("/approvals", response_model=list[Approval])
 async def list_approvals(
-    tenant_id: OptionalTenantId = None,
+    tenant_id: OptionalTenantId,
     status_: ApprovalStatus | None = Query(default=None, alias="status"),  # noqa: B008
     run_id: str | None = Query(default=None, max_length=64),
     limit: int = Query(default=50, ge=1, le=200),
@@ -81,7 +82,7 @@ async def list_approvals(
 @router.get("/approvals/{approval_id}", response_model=Approval)
 async def get_approval(
     approval_id: str,
-    tenant_id: OptionalTenantId = None,
+    tenant_id: OptionalTenantId,
     tooling: Tooling = Depends(get_tooling),  # noqa: B008
 ) -> Approval:
     try:
@@ -93,11 +94,14 @@ async def get_approval(
 @router.post("/approvals/{approval_id}/approve", response_model=Approval)
 async def approve(
     approval_id: str,
-    tenant_id: OptionalTenantId = None,
+    principal: CurrentPrincipal,
+    tenant_id: OptionalTenantId,
     tooling: Tooling = Depends(get_tooling),  # noqa: B008
 ) -> Approval:
     try:
-        return await tooling.approvals.approve(approval_id, decided_by="api", tenant_id=tenant_id)
+        return await tooling.approvals.approve(
+            approval_id, decided_by=principal.id, tenant_id=tenant_id
+        )
     except ApprovalNotFoundError as exc:
         raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
     except ApprovalConflictError as exc:
@@ -107,14 +111,15 @@ async def approve(
 @router.post("/approvals/{approval_id}/reject", response_model=Approval)
 async def reject(
     approval_id: str,
+    principal: CurrentPrincipal,
+    tenant_id: OptionalTenantId,
     body: RejectRequest | None = None,
-    tenant_id: OptionalTenantId = None,
     tooling: Tooling = Depends(get_tooling),  # noqa: B008
 ) -> Approval:
     try:
         return await tooling.approvals.reject(
             approval_id,
-            decided_by="api",
+            decided_by=principal.id,
             reason=body.reason if body else None,
             tenant_id=tenant_id,
         )

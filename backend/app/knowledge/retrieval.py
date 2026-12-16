@@ -8,6 +8,7 @@ from pydantic import BaseModel
 
 from app.core.llm import Embedder, LLMError
 from app.core.tenancy import validate_tenant_id
+from app.observability.tracing import span
 
 from .documents import DocumentStore
 from .vector_store import VectorStore, VectorStoreError
@@ -59,23 +60,27 @@ class Retriever:
         query = query.strip()
         if not query:
             raise ValueError("query must not be empty")
-        try:
-            vector = await self._embedder.embed_query(query)
-            found = await self._store.search(
-                tenant_id=tenant_id,
-                vector=vector,
-                embedding_model=self._embedder.model_ref,
-                limit=top_k or self.top_k,
-                min_score=self._min_score,
-            )
-        except LLMError as exc:
-            raise RetrievalError(f"query embedding failed: {exc}") from exc
-        except VectorStoreError as exc:
-            raise RetrievalError(f"vector search failed: {exc}") from exc
+        with span("retrieval.search", embedding_model=str(self._embedder.model_ref)) as search:
+            try:
+                vector = await self._embedder.embed_query(query)
+                found = await self._store.search(
+                    tenant_id=tenant_id,
+                    vector=vector,
+                    embedding_model=self._embedder.model_ref,
+                    limit=top_k or self.top_k,
+                    min_score=self._min_score,
+                )
+            except LLMError as exc:
+                search.fail(f"query embedding failed: {exc}")
+                raise RetrievalError(f"query embedding failed: {exc}") from exc
+            except VectorStoreError as exc:
+                search.fail(f"vector search failed: {exc}")
+                raise RetrievalError(f"vector search failed: {exc}") from exc
 
-        if self._documents is not None:
-            ready = self._documents.ready_ids(tenant_id, {c.document_id for c in found})
-            found = [c for c in found if c.document_id in ready]
+            if self._documents is not None:
+                ready = self._documents.ready_ids(tenant_id, {c.document_id for c in found})
+                found = [c for c in found if c.document_id in ready]
+            search.set(results=len(found))
         logger.info("retrieval tenant=%s results=%d", tenant_id, len(found))
         return [
             RetrievedChunk(

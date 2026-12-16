@@ -38,7 +38,7 @@ from .base import (
     tool_name,
 )
 from .config import ToolsConfig, ToolsConfigError, ToolsSettings
-from .executor import AgentToolbox, ToolExecutor, ToolGuard, ToolLimits
+from .executor import AgentToolbox, ToolCallObserver, ToolExecutor, ToolGuard, ToolLimits
 from .factory import Tooling, build_tooling
 from .registry import ApprovalPolicy, ToolPermissions, ToolRegistry, UnknownToolError
 from .rest import RestAuth, RestConnector, RestConnectorConfig, RestOperation, RestOperationTool
@@ -62,6 +62,7 @@ __all__ = [
     "SQLiteApprovalStore",
     "Tool",
     "ToolAccess",
+    "ToolCallObserver",
     "ToolCallRecord",
     "ToolCallStatus",
     "ToolContext",

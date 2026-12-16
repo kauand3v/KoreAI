@@ -40,6 +40,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from app import __version__
 from app.core.net import Resolver, UnsafeHostError, ensure_public_host, system_resolver
+from app.security.secrets import read_secret
 
 from .base import NAME_PART_PATTERN, Tool, ToolAccess, ToolError, tool_name
 from .schema import EMPTY_OBJECT_SCHEMA, check_schema
@@ -52,7 +53,7 @@ _RESERVED_HEADERS = {"authorization", "cookie", "proxy-authorization", "host", "
 _BODY_METHODS = {"POST", "PUT", "PATCH"}
 _ERROR_EXCERPT = 300
 #: Connector names used by built-in integrations.
-RESERVED_CONNECTORS = {"slack"}
+RESERVED_CONNECTORS = {"slack", "sandbox"}
 
 HttpMethod = Literal["GET", "POST", "PUT", "PATCH", "DELETE"]
 
@@ -61,7 +62,8 @@ class RestAuth(BaseModel):
     """Credentials sent with every request of a connector.
 
     ``bearer``: ``Authorization: Bearer <secret>``. ``header``: ``<header>: <secret>``
-    (for example ``X-API-Key``). The secret is read from ``secret_env``.
+    (for example ``X-API-Key``). The secret is read from the environment variable
+    ``secret_env``, or from the file named by ``<secret_env>_FILE``.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -228,11 +230,11 @@ class RestConnector:
     ) -> RestConnector:
         secret = None
         if config.auth is not None:
-            secret = env.get(config.auth.secret_env, "").strip()
+            secret = read_secret(config.auth.secret_env, env)
             if not secret:
                 raise ValueError(
                     f"connector {config.name!r} needs the environment variable "
-                    f"{config.auth.secret_env}"
+                    f"{config.auth.secret_env} (or {config.auth.secret_env}_FILE)"
                 )
         return cls(config, secret=secret, client=client, resolver=resolver)
 

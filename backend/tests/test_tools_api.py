@@ -141,7 +141,7 @@ def test_approve_through_the_api_runs_the_tool():
         response = c.post(f"/api/v1/approvals/{approval_id}/approve", headers=tenant)
         assert response.status_code == 200
         body = response.json()
-        assert body["status"] == "executed" and body["decided_by"] == "api"
+        assert body["status"] == "executed" and body["decided_by"] == "shared-key"
         assert world.send.calls == [{"text": "hello"}]
 
         again = c.post(f"/api/v1/approvals/{approval_id}/approve", headers=tenant)

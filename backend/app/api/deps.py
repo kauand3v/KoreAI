@@ -1,51 +1,50 @@
-"""Dependencies shared by the API routes: API key, tenant and services."""
+"""Dependencies shared by the API routes: authentication, tenant, audit and services.
+
+Every protected route depends on :func:`authenticate`, which returns the
+:class:`~app.security.Principal` (see :mod:`app.security.auth`). The tenant
+a request acts for always comes from the principal: with ``AUTH_MODE=api_keys``
+it is the key's tenant; with the shared key it is the ``X-Tenant-ID`` header.
+
+A refused request answers ``401`` (no valid key) or ``403`` (a key that
+cannot act for the tenant in ``X-Tenant-ID``), is recorded in the audit log
+as ``auth.failed`` and counted in the metrics.
+"""
 
 from __future__ import annotations
 
-import hmac
 from typing import Annotated
 
 from fastapi import Depends, Header, HTTPException, Request, status
-from fastapi.security import APIKeyHeader
+from fastapi.security import APIKeyHeader, HTTPAuthorizationCredentials, HTTPBearer
 
-from app.core.config import Settings, get_settings
 from app.core.tenancy import TENANT_ID_PATTERN
 from app.knowledge import KnowledgeService
 from app.memory import ConversationStore
+from app.observability.metrics import Metrics
 from app.orchestration import Orchestrator
+from app.security import (
+    AuditLog,
+    AuditOutcome,
+    AuthenticationError,
+    Authenticator,
+    Principal,
+    TenantMismatchError,
+)
 from app.tools import Tooling
 
-_api_key = APIKeyHeader(name="X-API-Key", auto_error=False)
-
-
-def require_api_key(
-    key: str | None = Depends(_api_key),  # noqa: B008
-    settings: Settings = Depends(get_settings),  # noqa: B008
-) -> None:
-    """Check the shared ``RUNS_API_KEY``. Not user authentication (Phase 5)."""
-    expected = settings.runs_api_key.get_secret_value() if settings.runs_api_key else ""
-    if not expected or key is None or not hmac.compare_digest(key.encode(), expected.encode()):
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "missing or invalid API key")
-
+_api_key = APIKeyHeader(
+    name="X-API-Key", auto_error=False, description="API key (or use Authorization: Bearer)."
+)
+_bearer = HTTPBearer(auto_error=False, description="API key as a bearer token.")
 
 _TENANT_DESCRIPTION = (
-    "Tenant the request acts for. Data of other tenants is never visible. Until user "
-    "authentication exists (Phase 5), any holder of the API key can name any tenant."
+    "Tenant the request acts for. With AUTH_MODE=api_keys the tenant comes from the key "
+    "and this header is optional (a different tenant is refused with 403); with the "
+    "shared key it names the tenant. Data of other tenants is never visible."
 )
 
-#: ``X-Tenant-ID`` header, required.
-TenantId = Annotated[
-    str,
-    Header(
-        alias="X-Tenant-ID",
-        pattern=TENANT_ID_PATTERN,
-        max_length=64,
-        description=_TENANT_DESCRIPTION,
-    ),
-]
-
-#: ``X-Tenant-ID`` header, optional (runs work without a tenant, as in Phase 2).
-OptionalTenantId = Annotated[
+#: The raw ``X-Tenant-ID`` header, validated.
+TenantHeader = Annotated[
     str | None,
     Header(
         alias="X-Tenant-ID",
@@ -54,6 +53,82 @@ OptionalTenantId = Annotated[
         description=_TENANT_DESCRIPTION,
     ),
 ]
+
+
+def get_audit(request: Request) -> AuditLog:
+    audit = getattr(request.app.state, "audit", None)
+    return audit if audit is not None else AuditLog()
+
+
+def get_metrics(request: Request) -> Metrics | None:
+    return getattr(request.app.state, "metrics", None)
+
+
+def authenticate(
+    request: Request,
+    tenant: TenantHeader = None,
+    key: str | None = Depends(_api_key),  # noqa: B008
+    bearer: HTTPAuthorizationCredentials | None = Depends(_bearer),  # noqa: B008
+) -> Principal:
+    """The authenticated caller; ``401``/``403`` (audited) otherwise."""
+    authenticator: Authenticator = request.app.state.authenticator
+    token = bearer.credentials if bearer is not None else key
+    audit = get_audit(request)
+    metrics = get_metrics(request)
+    try:
+        principal = authenticator.authenticate(token, tenant=tenant)
+    except AuthenticationError as exc:
+        if metrics is not None:
+            metrics.auth_failure(exc.reason)
+        audit.record(
+            "auth.failed",
+            actor=f"key:{exc.key_id}" if exc.key_id else "anonymous",
+            outcome=AuditOutcome.DENIED,
+            details={"reason": exc.reason, "method": request.method, "path": request.url.path},
+        )
+        raise HTTPException(
+            status.HTTP_401_UNAUTHORIZED,
+            "missing or invalid API key",
+            headers={"WWW-Authenticate": "Bearer"},
+        ) from None
+    except TenantMismatchError as exc:
+        if metrics is not None:
+            metrics.auth_failure("tenant_mismatch")
+        audit.record(
+            "auth.failed",
+            actor=exc.principal.id,
+            tenant_id=exc.principal.tenant_id,
+            outcome=AuditOutcome.DENIED,
+            details={
+                "reason": "tenant_mismatch",
+                "requested_tenant": exc.requested,
+                "method": request.method,
+                "path": request.url.path,
+            },
+        )
+        raise HTTPException(status.HTTP_403_FORBIDDEN, str(exc)) from None
+    request.state.principal = principal
+    return principal
+
+
+CurrentPrincipal = Annotated[Principal, Depends(authenticate)]
+
+
+def require_tenant(principal: CurrentPrincipal) -> str:
+    if principal.tenant_id is None:
+        raise HTTPException(422, "the X-Tenant-ID header is required")
+    return principal.tenant_id
+
+
+def optional_tenant(principal: CurrentPrincipal) -> str | None:
+    return principal.tenant_id
+
+
+#: The tenant of the request, required.
+TenantId = Annotated[str, Depends(require_tenant)]
+
+#: The tenant of the request, if any (runs work without a tenant with the shared key).
+OptionalTenantId = Annotated[str | None, Depends(optional_tenant)]
 
 
 def get_orchestrator(request: Request) -> Orchestrator:

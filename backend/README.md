@@ -1,6 +1,6 @@
 # KoreAI backend
 
-FastAPI application and Python core for KoreAI (pre-alpha: Phase 1 — Foundation, Phase 2 — Agent Runtime, Phase 3 — Knowledge and Memory and Phase 4 — Tools and Integrations).
+FastAPI application and Python core for KoreAI (pre-alpha: Phase 1 — Foundation, Phase 2 — Agent Runtime, Phase 3 — Knowledge and Memory, Phase 4 — Tools and Integrations and Phase 5 — Security and Observability).
 
 ## Run locally
 
@@ -27,20 +27,19 @@ ruff format --check .
 | Path | Status |
 | --- | --- |
 | `app/main.py` | FastAPI app factory (`create_app`) and `app` instance. |
-| `app/api/` | Routers: `GET /health`; `/api/v1/runs`, `/api/v1/conversations`, `/api/v1/knowledge`, `/api/v1/tools`, `/api/v1/approvals` and `/api/v1/integrations/slack` when enabled. |
+| `app/api/` | Routers: `GET /health`; `/api/v1/runs`, `/api/v1/audit`, `/api/v1/conversations`, `/api/v1/knowledge`, `/api/v1/tools`, `/api/v1/approvals`, `/api/v1/integrations/slack` and `GET /metrics` when enabled. Authentication and tenant dependencies in `deps.py`. |
 | `app/core/` | Settings (env vars, `.env`), logging, SQLite helper (`db.py`), tenant ids (`tenancy.py`), outbound address checks (`net.py`). |
 | `app/core/llm/` | Model provider abstraction: base interface, Ollama and OpenAI adapters (with tool calling), model selection and fallback, embeddings. |
-| `app/observability/` | Request timing middleware (`X-Process-Time-Ms` header + log line). |
+| `app/observability/` | Request middleware (request id, timing, log line), run traces, Prometheus metrics. |
 | `app/agents/` | Agent execution interface, specialists, Reviewer, Guardian, Browser, registry. |
 | `app/orchestration/` | Planner, plans, orchestration engine, execution state. |
 | `app/knowledge/` | PDF extraction, chunking, Qdrant vector store, ingestion service, retrieval, citations. |
 | `app/memory/` | Conversation memory and task memory (runs) in SQLite. |
 | `app/tools/` | Tool registry, permissions, approval policy, executor, approvals, REST connectors, tools file. |
 | `app/integrations/slack/` | Slack client, Slack tools, mentions as an entry point, approval buttons, request signatures. |
-| `app/security/` | Placeholder, Phase 5. |
+| `app/security/` | API keys and authentication, audit log, secret handling, code sandbox, operator CLI (`python -m app.security`). |
 
-The placeholder package only has a docstring saying what it will hold and in
-which roadmap phase. `tests/test_package_layout.py` keeps that layout in place.
+`tests/test_package_layout.py` keeps that layout in place.
 
 ## Configuration
 
@@ -68,9 +67,19 @@ which roadmap phase. `tests/test_package_layout.py` keeps that layout in place.
 | `BROWSER_MAX_BYTES` | Browser: largest page body | `1000000` |
 | `BROWSER_MAX_CHARS_PER_PAGE` | Browser: page text passed to the LLM | `20000` |
 | `BROWSER_TIMEOUT_SECONDS` | Browser: per-request timeout | `15` |
-| `RUNS_API_ENABLED` | Mount `/api/v1/runs` | `false` |
-| `RUNS_API_KEY` | Shared `X-API-Key`, at least 32 characters | none |
+| `RUNS_API_ENABLED` | Mount `/api/v1/runs` (and `/api/v1/audit`) | `false` |
+| `AUTH_MODE` | `shared_key` (one key, any tenant; refused in production) or `api_keys` (per-tenant keys) | `shared_key` |
+| `RUNS_API_KEY` | Shared `X-API-Key` with `AUTH_MODE=shared_key`, at least 32 characters | none |
 | `RUNS_API_MAX_ACTIVE` | Most runs in flight through the API (`429` beyond) | `10` |
+| `RUNS_MAX_ACTIVE_PER_TENANT` | Most runs in flight for one tenant (API and Slack; `429` beyond) | none |
+| `RUN_TIMEOUT_SECONDS` | Time limit for a whole run (planning, tasks, review) | `600` |
+| `RUN_MAX_TOKENS` | Token budget of a run (all LLM calls); none = no budget | none |
+| `TRACE_MAX_SPANS` | Most trace spans kept per run | `500` |
+| `METRICS_ENABLED` / `METRICS_TOKEN` | Mount `GET /metrics` / its bearer token, at least 32 characters | `false` / none |
+| `SANDBOX_ENABLED` | Offer the `sandbox.run_python` tool (still needs a grant) | `true` |
+| `SANDBOX_RUNTIME` / `SANDBOX_IMAGE` | Container runtime / image of the sandbox | `runsc` / `python:3.12-slim` |
+| `SANDBOX_TIMEOUT_SECONDS` / `SANDBOX_MEMORY_MB` / `SANDBOX_CPUS` / `SANDBOX_PIDS_LIMIT` | Limits per sandbox run | `10` / `256` / `1` / `64` |
+| `SANDBOX_MAX_CODE_CHARS` / `SANDBOX_MAX_OUTPUT_CHARS` / `SANDBOX_MAX_CONCURRENT` | Code size / captured output / runs at once | `20000` / `8000` / `2` |
 | `MEMORY_ENABLED` | Conversations API and task memory (needs the runs API) | `false` |
 | `KNOWLEDGE_ENABLED` | Documents and search API, retrieval for the Researcher (needs the runs API) | `false` |
 | `SQLITE_PATH` | SQLite file (documents registry, conversations, runs) | `data/koreai.db` |
@@ -98,6 +107,12 @@ which roadmap phase. `tests/test_package_layout.py` keeps that layout in place.
 | `SLACK_APPROVALS_CHANNEL` / `SLACK_APPROVER_IDS` | Approval requests with buttons / who may press them | none |
 | `SLACK_TIMEOUT_SECONDS` | Per-request timeout to the Slack Web API | `10` |
 
+Secrets (`RUNS_API_KEY`, `METRICS_TOKEN`, `OPENAI_API_KEY`, `QDRANT_API_KEY`,
+`SLACK_BOT_TOKEN`, `SLACK_SIGNING_SECRET` and connector credentials named in
+the tools file) can also be read from a file: set `<NAME>_FILE` to its path
+(for Docker or Kubernetes secrets) instead of `<NAME>`. See
+[Secrets](#secrets-appsecuritysecretspy).
+
 ## Model provider abstraction (`app/core/llm/`)
 
 - `LLMProvider` is the interface every adapter implements (`chat(request, model)`).
@@ -111,7 +126,8 @@ which roadmap phase. `tests/test_package_layout.py` keeps that layout in place.
   the next model; an invalid request (other 4xx) is raised without fallback.
   A model whose provider is not configured is refused at startup.
 - Each call logs model, latency and token counts. `ChatResponse.usage` carries
-  the token counts for the cost tracking planned in Phase 5.
+  the token counts; runs add them up, `RUN_MAX_TOKENS` caps them and the
+  metrics count them per provider and model (no cost in money yet).
 
 ```python
 from app.core.llm import ChatRequest, LLMSettings, Message, build_router
@@ -222,12 +238,12 @@ is the main control.
 
 ### HTTP access (`/api/v1/runs`)
 
-> **Off by default.** Every run spends LLM tokens, and there is no user
-> authentication before Phase 5. Enable it only where you control who can
-> reach the backend.
+> **Off by default.** Every run spends LLM tokens. In production use
+> `AUTH_MODE=api_keys` (see [Authentication](#authentication-and-tenants)).
 
 With `RUNS_API_ENABLED=true` and `RUNS_API_KEY` (32+ characters, e.g.
-`openssl rand -hex 32`), every request needs `X-API-Key: <key>`:
+`openssl rand -hex 32`), every request needs `X-API-Key: <key>` (with
+`AUTH_MODE=api_keys`, a tenant's API key instead):
 
 ```bash
 curl -X POST localhost:8000/api/v1/runs -H "X-API-Key: $RUNS_API_KEY" \
@@ -238,8 +254,10 @@ curl localhost:8000/api/v1/runs/<id> -H "X-API-Key: $RUNS_API_KEY"   # poll unti
 curl localhost:8000/api/v1/runs -H "X-API-Key: $RUNS_API_KEY"        # recent runs
 ```
 
-Runs execute in the background; at most `RUNS_API_MAX_ACTIVE` at once
-(`429` beyond). An unknown `agent` or a blank objective is `422`. Runs still
+Runs execute in the background; at most `RUNS_API_MAX_ACTIVE` at once,
+and at most `RUNS_MAX_ACTIVE_PER_TENANT` for one tenant (`429` beyond). A
+run that goes over `RUN_TIMEOUT_SECONDS` or `RUN_MAX_TOKENS` is stopped and
+failed with the reason. `GET /api/v1/runs/<id>/trace` returns its trace. An unknown `agent` or a blank objective is `422`. Runs still
 in flight are cancelled (marked failed) when the server stops. With an
 `X-Tenant-ID` header the run works for that tenant (its documents and
 conversations) and is listed and readable only with the same header; see
@@ -247,13 +265,15 @@ conversations) and is listed and readable only with the same header; see
 
 Limits, on purpose:
 
-- Specialists have no code execution. They only call the tools granted to
-  them in the tools file (see [Tools and integrations](#tools-and-integrations-apptools-appintegrations));
+- Specialists do not execute code themselves. They only call the tools
+  granted to them in the tools file (including `sandbox.run_python`, which
+  runs code in an isolated container, see [Sandbox](#isolated-code-execution-appsecuritysandboxpy)) (see [Tools and integrations](#tools-and-integrations-apptools-appintegrations));
   without a grant they have none. Only the Researcher searches documents,
   when knowledge is enabled; the other prompts say they have no retrieval
   and forbid invented sources.
-- The API key is a shared secret, not per-user authentication or RBAC
-  (Phase 5). Any key holder can name any tenant in `X-Tenant-ID`.
+- With `AUTH_MODE=shared_key` the key is shared: any holder can name any
+  tenant in `X-Tenant-ID`. Use `AUTH_MODE=api_keys` to bind keys to
+  tenants. There are no roles (RBAC is not implemented).
 - Runs persist only with `MEMORY_ENABLED`. No streaming or retries beyond
   the model router's fallback.
 
@@ -364,9 +384,9 @@ SQLite (`SQLITE_PATH`, `app/core/db.py`) holds the documents registry,
 conversations and runs. Its queries are short and run on the event loop
 thread; PostgreSQL is planned for larger deployments.
 
-Known limits: PDF only; no OCR; PDF parsing is bounded but not sandboxed
-(Phase 5); tenants are named by the caller until authentication exists
-(Phase 5); no retention policy for conversations and runs; Graph RAG and
+Known limits: PDF only; no OCR; PDF parsing is bounded but runs in the
+backend process, not in the sandbox; with `AUTH_MODE=shared_key` tenants are
+named by the caller (use `AUTH_MODE=api_keys`); no retention policy for conversations and runs; Graph RAG and
 episodic memory are not implemented.
 
 Tests: `tests/knowledge/`, `tests/memory/`, `tests/runtime/test_knowledge_agent.py`,
@@ -441,8 +461,10 @@ missing, or a grant or override names nothing that exists.
 
 - **Tools** are named `<connector>.<operation>` (models see `crm__find_contacts`).
 - **Permissions** map an agent (`researcher`, `analyst`, `developer`,
-  `creative`) to tool names or `<connector>.*`. Same for every tenant:
-  tenant-level permissions are Phase 5.
+  `creative`) to tool names or `<connector>.*`. Same for every tenant
+  (tenant-level permissions are not implemented yet); tools that belong to
+  a tenant, such as the Slack tools with `SLACK_TENANT_ID`, serve only that
+  tenant's runs.
 - **Approval**: `write` tools need a human approval, `read` tools do not.
   `requires_approval` overrides that per tool (`true` to also hold a read,
   `false` to let a write run directly, an explicit operator decision).
@@ -495,8 +517,10 @@ curl -X POST localhost:8000/api/v1/approvals/<id>/reject "${H[@]}" \
 - Requests expire after `TOOL_APPROVAL_TTL_SECONDS`. A request whose tool
   was running when the server stopped is marked `failed` on restart
   (whether the action happened is unknown).
-- API decisions are recorded as `decided_by: "api"`: the key is shared and
-  does not identify a person (Phase 5). Slack decisions record the user.
+- API decisions record who decided in `decided_by`: `key:<key id>` with
+  `AUTH_MODE=api_keys`, `shared-key` with the shared key (which does not
+  identify a person). Slack decisions record the user (`slack:<user id>`).
+  Every decision is in the audit log.
 - Approvals are always kept in SQLite (`SQLITE_PATH`); the run that asked is
   kept across restarts only with `MEMORY_ENABLED`.
 
@@ -518,15 +542,17 @@ Setup and the Slack app manifest: [`integrations/slack/`](../integrations/slack/
 - **Approval buttons** (`SLACK_APPROVALS_CHANNEL`, `SLACK_APPROVER_IDS`):
   every approval request is posted with Approve / Reject; only the listed
   users can press them, and the message then shows the outcome. Decisions
-  made through the API update the message too.
+  made through the API update the message too. With `SLACK_TENANT_ID`, only
+  that tenant's requests are posted and can be decided from Slack.
+- **Tenant**: `SLACK_TENANT_ID` is the tenant the workspace belongs to.
+  Runs started by mentions work for it, and the Slack tools serve only its
+  runs. With `AUTH_MODE=api_keys`, mentions and approval buttons require it.
 - `POST /api/v1/integrations/slack/events` and `/interactions` take no API
   key: every request must carry a valid Slack signature less than five
   minutes old (`401` otherwise). They answer within Slack's three seconds
   and do the work afterwards.
 
-Known limits: tool permissions are per agent, not per tenant (Phase 5); the
-API key is shared, so API approvals do not identify a person (Phase 5);
-approving does not resume the run that asked (the approval holds the
+Known limits: tool permissions are per agent, not per tenant; approving does not resume the run that asked (the approval holds the
 outcome); Slack threads are not mapped to conversations; no
 vendor-specific connectors, database tools, marketplace or third-party agent
 integrations.
@@ -536,6 +562,134 @@ Tests: `tests/tools/`, `tests/integrations/`, `tests/runtime/test_tool_agent.py`
 `tests/test_services.py` use fake tools, mocked HTTP (connectors and the
 Slack Web API), a fake DNS resolver and scripted LLMs. No test calls Slack,
 a connector or a model.
+
+## Security and observability (`app/security/`, `app/observability/`)
+
+Phase 5. Everything below is on whenever the runs API is on, except API keys
+and the metrics endpoint, which are opt-in.
+
+### Authentication and tenants
+
+Two modes, chosen with `AUTH_MODE`:
+
+- `shared_key` (default, for development): one `RUNS_API_KEY`; the caller
+  names the tenant in `X-Tenant-ID`. Refused at startup with
+  `ENVIRONMENT=production`.
+- `api_keys`: each key belongs to one tenant. The tenant comes from the
+  key; an `X-Tenant-ID` header naming another tenant is refused with `403`.
+  Keys look like `kai_<id>_<secret>`; only their SHA-256 hash is stored
+  (SQLite, `SQLITE_PATH`), and they can expire and be revoked.
+
+Keys are managed by operators on the command line (no HTTP endpoint):
+
+```bash
+python -m app.security keys create --tenant acme --name "crm sync" --expires-in-days 90
+# prints the key once: kai_3f2a..._...
+python -m app.security keys list --tenant acme
+python -m app.security keys revoke <key id>
+```
+
+Send the key as `X-API-Key: <key>` or `Authorization: Bearer <key>`. A
+missing, unknown, revoked or expired key is `401`; the refusal is audited
+(`auth.failed`, with the key id but never the key) and counted. Requests
+from Slack keep using Slack's signature, and runs they start work for
+`SLACK_TENANT_ID`.
+
+### Tenant isolation
+
+Every route acts for the principal's tenant: runs, traces, conversations,
+documents, approvals and the audit log of other tenants answer `404` or are
+not listed. Tools can belong to a tenant (`Tool.tenant_id`): the executor
+refuses them for runs of other tenants and the model does not see them.
+`RUNS_MAX_ACTIVE_PER_TENANT` keeps one tenant from using every run slot.
+
+### Execution boundaries
+
+On top of the per-task and per-tool limits of Phases 2 and 4:
+
+- `RUN_TIMEOUT_SECONDS`: a run that takes longer is cancelled and failed
+  ("timed out after 600s (RUN_TIMEOUT_SECONDS)").
+- `RUN_MAX_TOKENS`: the run's token budget, checked after planning and
+  after each task; tasks not started yet are skipped once it is used up. A
+  run whose tasks all finished keeps its output.
+- Each limit hit is logged, counted (`koreai_execution_limits_hit_total`)
+  and audited (`run.limit_exceeded`).
+
+### Audit log
+
+An append-only record of security-relevant actions, in SQLite (table
+`audit_events`, no update or delete in the code) and as JSON lines on the
+`koreai.audit` logger: `auth.failed`, `run.created`, `run.limit_exceeded`,
+`tool.called`, `approval.approved`, `approval.rejected`,
+`document.uploaded`, `document.deleted`, `conversation.created`,
+`conversation.deleted`, `api_key.created`, `api_key.revoked`. Each event has
+the time, tenant, actor (`key:<id>`, `shared-key`, `agent:<name>`,
+`slack:<user>`, `cli`, or `anonymous` for a request without a known key),
+outcome, target, request id and a few details.
+Objectives, tool arguments, results and document text are never stored
+there.
+
+```bash
+curl "localhost:8000/api/v1/audit?action=approval.&limit=50" -H "X-API-Key: $KEY"
+```
+
+### Traces and metrics
+
+- Every request gets an `X-Request-ID` (kept from the request when valid),
+  added to every log line and audit event, and an `X-Process-Time-Ms`.
+- Every run records a trace: spans for planning, each task, each LLM call
+  (provider, model, attempt, fallback, tokens), each tool call, each
+  document search and the review, with durations and errors (redacted).
+  Read it with `GET /api/v1/runs/<id>/trace`; it is kept with the run (at
+  most `TRACE_MAX_SPANS` spans).
+- With `METRICS_ENABLED=true`, `GET /metrics` serves Prometheus metrics,
+  protected by `Authorization: Bearer <METRICS_TOKEN>`: HTTP requests and
+  latency by route template, runs by status, active runs and run duration,
+  tasks by agent, LLM calls, latency and tokens by provider and model, tool
+  calls by tool and status, authentication failures, Guardian blocks and
+  limits hit. Labels never hold tenant ids, run ids or user input.
+
+### Secrets (`app/security/secrets.py`)
+
+- Every secret can come from `<NAME>` or from a file named by `<NAME>_FILE`
+  (both set is an error; files over 64 KiB are refused).
+- Known secret values, and anything that looks like a credential (API keys,
+  tokens, private keys, KoreAI keys), are redacted from log lines, including
+  exception text.
+- The tools file is refused if it contains what looks like a credential:
+  connectors name the environment variable instead.
+- The sandbox gets none of the backend's environment.
+
+### Isolated code execution (`app/security/sandbox.py`)
+
+`sandbox.run_python` (a `read` tool: it has no effect outside its container)
+runs Python written by an agent in a new container per call, with
+`docker run` under gVisor (`SANDBOX_RUNTIME=runsc`): no network, read-only
+root file system with a small in-memory `/tmp`, unprivileged user, all
+capabilities dropped, `no-new-privileges`, memory, CPU and process limits, a
+time limit after which the container is killed, and capped code and output.
+The image is never pulled implicitly.
+
+It is registered when tools are enabled and `SANDBOX_ENABLED` is not
+`false`, and an agent can use it only with a grant in the tools file
+(`"developer": ["sandbox.run_python"]`). It needs the `docker` CLI, a Docker
+daemon with gVisor installed as the `runsc` runtime, and the image pulled
+(`docker pull python:3.12-slim`). Without them the call fails with the
+reason. The compose stack's backend container has no Docker, so the sandbox
+needs a backend run on a host prepared for it. Validate the host's Docker
+and gVisor installation independently: time limits alone are not a security
+boundary.
+
+Known limits: no roles (RBAC), no tenant-level tool or agent permissions, no
+cost tracking in money, no key management over HTTP, no user accounts or
+single sign-on, and no trace exporter (such as OpenTelemetry); traces are
+kept with the run.
+
+Tests: `tests/security/`, `tests/observability/`,
+`tests/runtime/test_engine_phase5.py`, `tests/tools/test_executor_tenancy.py`,
+`tests/integrations/test_slack_tenant.py` and `tests/test_auth_api.py` use
+fake clocks, SQLite in memory, a fake Docker process and scripted LLMs. No
+test needs Docker or calls a model.
 
 ## `GET /health`
 

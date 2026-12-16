@@ -45,6 +45,20 @@ human approval are not run: they are recorded as ``pending_approval`` and
 ``run.approval_requests`` lists their approvals; the run never waits for a
 decision.
 
+Security and observability (Phase 5):
+
+- **Execution boundaries.** Each run has a time limit
+  (``RUN_TIMEOUT_SECONDS``) and an optional token budget
+  (``RUN_MAX_TOKENS``), and :meth:`Orchestrator.active_runs_for` lets callers
+  cap the runs in flight per tenant. A run stopped by a limit fails with the
+  limit in its error, and the stop is audited and counted.
+- **Traces.** Every run records a trace (``run.trace``): spans for the run,
+  planning, each task, each LLM call, each tool call, document searches and
+  the review (see :mod:`app.observability.tracing`).
+- **Audit and metrics.** With an audit log, starting a run is audited with
+  who started it (``run.created_by``); with metrics, runs, tasks, Guardian
+  blocks and limits are counted.
+
 :meth:`Orchestrator.run` executes a run and waits for it;
 :meth:`Orchestrator.submit` starts it in the background and returns the run
 at once, so callers such as the HTTP API can poll its state.
@@ -60,6 +74,7 @@ from typing import Protocol
 from app.agents import (
     AgentError,
     AgentRegistry,
+    AgentResult,
     AgentTask,
     BrowserAgent,
     BrowserSettings,
@@ -76,6 +91,9 @@ from app.agents import (
 from app.agents.guardian import describe as describe_findings
 from app.core.tenancy import validate_tenant_id
 from app.knowledge.citations import Citation, CitationRegistry
+from app.observability.metrics import Metrics
+from app.observability.tracing import Trace, span, use_trace
+from app.security.audit import AuditLog, AuditOutcome
 from app.tools import ToolExecutor
 
 from .config import OrchestrationSettings
@@ -120,12 +138,17 @@ class Orchestrator:
         settings: OrchestrationSettings | None = None,
         store: RunStore | None = None,
         memory: ConversationMemory | None = None,
+        audit: AuditLog | None = None,
+        metrics: Metrics | None = None,
     ):
         self.agents = agents
         self.planner = planner
         self.guardian = guardian
         self.memory = memory
-        self._background: set[asyncio.Task[Run]] = set()
+        self.audit = audit
+        self.metrics = metrics
+        #: Background runs started by submit(), with the tenant each works for.
+        self._background: dict[asyncio.Task[Run], str | None] = {}
         self.settings = settings or OrchestrationSettings()
         self.reviewer = reviewer if self.settings.review_results else None
         self.store: RunStore = store or InMemoryRunStore()
@@ -149,6 +172,7 @@ class Orchestrator:
         *,
         tenant_id: str | None = None,
         conversation_id: str | None = None,
+        actor: str | None = None,
     ) -> Run:
         """Create and store a run, after the Guardian's objective checks.
 
@@ -169,14 +193,35 @@ class Orchestrator:
                 raise ValueError("a conversation needs a tenant")
             if not self.memory.exists(tenant_id, conversation_id):
                 raise LookupError("conversation not found")
-        run = Run(objective=objective, tenant_id=tenant_id, conversation_id=conversation_id)
+        run = Run(
+            objective=objective,
+            tenant_id=tenant_id,
+            conversation_id=conversation_id,
+            created_by=actor,
+        )
         if self.guardian is not None:
             findings = self.guardian.check_objective(objective)
             if findings:
                 run.guardian_findings.extend(findings)
                 run.fail(f"blocked by guardian: {describe_findings(findings)}")
                 logger.warning("run blocked run_id=%s stage=objective", run.id)
+                if self.metrics is not None:
+                    self.metrics.guardian_block("objective")
+                    self.metrics.run_finished("failed", 0.0, 0, 0)
         self.store.save(run)
+        if self.audit is not None:
+            self.audit.record(
+                "run.created",
+                actor=actor or "system",
+                tenant_id=tenant_id,
+                outcome=AuditOutcome.FAILURE if run.finished else AuditOutcome.SUCCESS,
+                target_type="run",
+                target_id=run.id,
+                details={
+                    "conversation_id": conversation_id,
+                    "blocked_by_guardian": run.finished,
+                },
+            )
         return run
 
     async def run(
@@ -186,6 +231,7 @@ class Orchestrator:
         agent: str | None = None,
         tenant_id: str | None = None,
         conversation_id: str | None = None,
+        actor: str | None = None,
     ) -> Run:
         """Execute ``objective`` and return the finished run.
 
@@ -195,7 +241,9 @@ class Orchestrator:
         run and its unfinished tasks are marked failed before the exception
         propagates, so no run is left in an active state.
         """
-        run = self.create_run(objective, tenant_id=tenant_id, conversation_id=conversation_id)
+        run = self.create_run(
+            objective, tenant_id=tenant_id, conversation_id=conversation_id, actor=actor
+        )
         return await self.execute(run, agent=agent)
 
     def submit(
@@ -206,6 +254,7 @@ class Orchestrator:
         tenant_id: str | None = None,
         conversation_id: str | None = None,
         on_finish: RunCallback | None = None,
+        actor: str | None = None,
     ) -> Run:
         """Start a run in the background and return it immediately.
 
@@ -216,7 +265,9 @@ class Orchestrator:
         before it started, which is returned already failed); its errors are
         logged.
         """
-        run = self.create_run(objective, tenant_id=tenant_id, conversation_id=conversation_id)
+        run = self.create_run(
+            objective, tenant_id=tenant_id, conversation_id=conversation_id, actor=actor
+        )
         if run.status is not RunStatus.FAILED:
             work = (
                 self.execute(run, agent=agent)
@@ -224,7 +275,7 @@ class Orchestrator:
                 else self._execute_then(run, agent, on_finish)
             )
             task = asyncio.create_task(work, name=f"run-{run.id}")
-            self._background.add(task)
+            self._background[task] = run.tenant_id
             task.add_done_callback(self._forget)
         return run
 
@@ -242,7 +293,7 @@ class Orchestrator:
         return run
 
     def _forget(self, task: asyncio.Task[Run]) -> None:
-        self._background.discard(task)
+        self._background.pop(task, None)
         # The error is already logged and recorded on the run by execute().
         if not task.cancelled():
             task.exception()
@@ -252,13 +303,33 @@ class Orchestrator:
         """Background runs started by :meth:`submit` that have not finished."""
         return len(self._background)
 
+    def active_runs_for(self, tenant_id: str | None) -> int:
+        """Background runs of ``tenant_id`` (``None``: runs without a tenant) not finished."""
+        return sum(1 for tenant in self._background.values() if tenant == tenant_id)
+
     async def execute(self, run: Run, *, agent: str | None = None) -> Run:
         """Execute a run made by :meth:`create_run`."""
         if run.status in (RunStatus.COMPLETED, RunStatus.FAILED):
             return run
         logger.info("run started run_id=%s mode=%s", run.id, "single" if agent else "planned")
+        trace = Trace(run.trace_id, run.trace, max_spans=self.settings.trace_max_spans)
+        if self.metrics is not None:
+            self.metrics.runs_active.inc()
         try:
-            return await self._drive(run, agent)
+            with use_trace(trace), span("run", mode="single" if agent else "planned") as root:
+                limit = self.settings.run_timeout_seconds
+                try:
+                    async with asyncio.timeout(limit) as deadline:
+                        await self._drive(run, agent)
+                except TimeoutError:
+                    if not deadline.expired():
+                        raise
+                    run.abort(f"timed out after {limit:g}s (RUN_TIMEOUT_SECONDS)")
+                    self._limit_hit(run, "run_timeout", limit)
+                root.set(status=run.status.value, tasks=len(run.tasks))
+                if run.status is RunStatus.FAILED:
+                    root.fail(run.error or "failed")
+            return run
         except asyncio.CancelledError:
             run.abort("cancelled")
             logger.warning("run cancelled run_id=%s", run.id)
@@ -268,7 +339,48 @@ class Orchestrator:
             logger.exception("run crashed run_id=%s", run.id)
             raise
         finally:
+            if trace.dropped_spans:
+                logger.warning(
+                    "trace spans dropped run_id=%s count=%d", run.id, trace.dropped_spans
+                )
+            if self.metrics is not None:
+                self.metrics.runs_active.dec()
+                usage = run.usage
+                elapsed = (
+                    (run.finished_at - run.created_at).total_seconds() if run.finished_at else None
+                )
+                self.metrics.run_finished(
+                    run.status.value, elapsed, usage.prompt_tokens, usage.completion_tokens
+                )
             self._persist(run)
+
+    def _limit_hit(self, run: Run, limit: str, value: float | int) -> None:
+        logger.warning("run stopped by a limit run_id=%s limit=%s value=%s", run.id, limit, value)
+        if self.metrics is not None:
+            self.metrics.limit_hit(limit)
+        if self.audit is not None:
+            self.audit.record(
+                "run.limit_exceeded",
+                actor="system",
+                tenant_id=run.tenant_id,
+                outcome=AuditOutcome.FAILURE,
+                target_type="run",
+                target_id=run.id,
+                details={"limit": limit, "value": value, "tokens": run.usage.total_tokens},
+            )
+
+    def _over_budget(self, run: Run) -> bool:
+        budget = self.settings.run_max_tokens
+        return budget is not None and run.usage.total_tokens >= budget
+
+    def _stop_over_budget(self, run: Run, *, output: str | None = None) -> None:
+        budget = self.settings.run_max_tokens
+        run.fail(
+            f"token budget exceeded: used {run.usage.total_tokens} of {budget} tokens "
+            "(RUN_MAX_TOKENS)",
+            output=output,
+        )
+        self._limit_hit(run, "run_max_tokens", budget or 0)
 
     def _persist(self, run: Run) -> None:
         try:
@@ -311,19 +423,34 @@ class Orchestrator:
     async def _drive(self, run: Run, agent: str | None) -> Run:
         objective = run.objective
         history = self._history(run)
-        try:
-            plan = await self._plan(run, agent, history)
-        except (PlanningError, PlanValidationError) as exc:
-            if isinstance(exc, PlanningError):
-                run.planning_usage = exc.usage
-            run.fail(f"planning failed: {exc}")
-            logger.warning("run failed run_id=%s stage=planning error=%s", run.id, exc)
+        plan: Plan | None = None
+        with span("plan", mode="single" if agent else "planned") as plan_span:
+            try:
+                plan = await self._plan(run, agent, history)
+            except (PlanningError, PlanValidationError) as exc:
+                if isinstance(exc, PlanningError):
+                    run.planning_usage = exc.usage
+                plan_span.fail(str(exc))
+                run.fail(f"planning failed: {exc}")
+                logger.warning("run failed run_id=%s stage=planning error=%s", run.id, exc)
+            plan_span.set(
+                tasks=len(plan.tasks) if plan else 0,
+                prompt_tokens=run.planning_usage.prompt_tokens,
+                completion_tokens=run.planning_usage.completion_tokens,
+            )
+        if plan is None:
+            return run
+        if self._over_budget(run):
+            self._stop_over_budget(run)
             return run
 
         run.start(plan)
         await self._execute(run, history)
 
         failed = [t for t in run.tasks if t.status is not TaskStatus.SUCCEEDED]
+        if self._over_budget(run):
+            self._stop_over_budget(run, output=None if failed else aggregate(run))
+            return run
         if failed:
             detail = "; ".join(f"{t.id} {t.status}: {t.error}" for t in failed)
             run.fail(f"tasks did not succeed: {detail}")
@@ -335,14 +462,22 @@ class Orchestrator:
             run.complete(output)
         else:
             run.start_review()
-            try:
-                run.review = await self.reviewer.review(objective, output, run.citations)
-                run.review_usage = run.review.usage
-            except AgentError as exc:
-                run.review_usage = exc.usage
-                run.fail(f"review failed: {exc}", output=output)
-                logger.warning("run failed run_id=%s stage=review error=%s", run.id, exc)
-                return run
+            with span("review") as review_span:
+                try:
+                    run.review = await self.reviewer.review(objective, output, run.citations)
+                    run.review_usage = run.review.usage
+                except AgentError as exc:
+                    run.review_usage = exc.usage
+                    review_span.fail(str(exc))
+                    run.fail(f"review failed: {exc}", output=output)
+                    logger.warning("run failed run_id=%s stage=review error=%s", run.id, exc)
+                    return run
+                finally:
+                    review_span.set(
+                        prompt_tokens=run.review_usage.prompt_tokens,
+                        completion_tokens=run.review_usage.completion_tokens,
+                    )
+                review_span.set(approved=run.review.verdict.approved)
             run.complete(output)
 
         self._record_turn(run)
@@ -388,6 +523,12 @@ class Orchestrator:
                     state.skip(f"dependencies did not succeed: {', '.join(blocked)}")
                     return
                 async with slots:
+                    if self._over_budget(run):
+                        state.skip(
+                            f"token budget of {self.settings.run_max_tokens} tokens used up "
+                            "(RUN_MAX_TOKENS)"
+                        )
+                        return
                     await self._run_task(run, state, history, citations)
             finally:
                 done[state.id].set()
@@ -441,38 +582,33 @@ class Orchestrator:
         state.start()
         logger.info("task started run_id=%s task=%s agent=%s", run.id, state.id, state.agent)
         timeout = self.settings.task_timeout_seconds
-        try:
-            result = await asyncio.wait_for(agent.run(task), timeout=timeout)
-        except TimeoutError:
-            state.fail(f"timed out after {timeout:g}s")
-        except AgentError as exc:
-            state.fail(str(exc), usage=exc.usage)
-        except Exception as exc:
-            # A bug in an agent must not leave the run stuck in "running".
-            logger.exception("task crashed run_id=%s task=%s", run.id, state.id)
-            state.fail(f"unexpected error: {type(exc).__name__}: {exc}")
-        else:
-            output, cited = citations.adopt(
-                result.output,
-                result.citations,
-                inherited=(c for item in inputs for c in item.citations),
-            )
-            # Cited passages are returned and stored with the output, so the
-            # Guardian checks them too.
-            checked = "\n\n".join([output, *(c.excerpt for c in cited)])
-            findings = (
-                self.guardian.check_output(checked, task_id=state.id)
-                if self.guardian is not None
-                else []
-            )
-            if findings:
-                # The output is dropped: it is not stored, passed on or returned.
-                run.guardian_findings.extend(findings)
-                state.fail(
-                    f"blocked by guardian: {describe_findings(findings)}", usage=result.usage
-                )
+        with span("task", task_id=state.id, agent=state.agent) as task_span:
+            try:
+                result = await asyncio.wait_for(agent.run(task), timeout=timeout)
+            except TimeoutError:
+                state.fail(f"timed out after {timeout:g}s")
+            except AgentError as exc:
+                state.fail(str(exc), usage=exc.usage)
+            except Exception as exc:
+                # A bug in an agent must not leave the run stuck in "running".
+                logger.exception("task crashed run_id=%s task=%s", run.id, state.id)
+                state.fail(f"unexpected error: {type(exc).__name__}: {exc}")
             else:
-                state.succeed(output, model=result.model, usage=result.usage, citations=cited)
+                self._finish_task(run, state, result, inputs, citations)
+            task_span.set(
+                status=state.status.value,
+                model=state.model,
+                prompt_tokens=state.usage.prompt_tokens,
+                completion_tokens=state.usage.completion_tokens,
+                tool_calls=len(state.tool_calls),
+            )
+            if state.status is not TaskStatus.SUCCEEDED:
+                task_span.fail(state.error or state.status.value)
+        if self.metrics is not None:
+            latency = state.latency_ms
+            self.metrics.task_finished(
+                state.agent, state.status.value, latency / 1000 if latency is not None else None
+            )
         logger.info(
             "task finished run_id=%s task=%s status=%s latency_ms=%.0f",
             run.id,
@@ -480,6 +616,36 @@ class Orchestrator:
             state.status,
             state.latency_ms or 0,
         )
+
+    def _finish_task(
+        self,
+        run: Run,
+        state: TaskState,
+        result: AgentResult,
+        inputs: list[TaskInput],
+        citations: CitationRegistry,
+    ) -> None:
+        output, cited = citations.adopt(
+            result.output,
+            result.citations,
+            inherited=(c for item in inputs for c in item.citations),
+        )
+        # Cited passages are returned and stored with the output, so the
+        # Guardian checks them too.
+        checked = "\n\n".join([output, *(c.excerpt for c in cited)])
+        findings = (
+            self.guardian.check_output(checked, task_id=state.id)
+            if self.guardian is not None
+            else []
+        )
+        if findings:
+            # The output is dropped: it is not stored, passed on or returned.
+            run.guardian_findings.extend(findings)
+            state.fail(f"blocked by guardian: {describe_findings(findings)}", usage=result.usage)
+            if self.metrics is not None:
+                self.metrics.guardian_block("output")
+        else:
+            state.succeed(output, model=result.model, usage=result.usage, citations=cited)
 
 
 def aggregate(run: Run) -> str:
@@ -504,6 +670,8 @@ def build_orchestrator(
     store: RunStore | None = None,
     tools: ToolExecutor | None = None,
     guardian: GuardianAgent | None = None,
+    audit: AuditLog | None = None,
+    metrics: Metrics | None = None,
 ) -> Orchestrator:
     """An orchestrator with the built-in agents on ``client``.
 
@@ -514,7 +682,7 @@ def build_orchestrator(
     ``store`` replaces the in-memory run store (e.g. with task memory); with
     ``tools`` the specialists get the tools granted to them. ``guardian``
     replaces the one built from ``guardian_policy`` (pass the same instance
-    the tool executor uses).
+    the tool executor uses). ``audit`` and ``metrics`` record runs (Phase 5).
     """
     specialists = build_specialists(client, retriever=retriever, tools=tools)
     if tools is not None:
@@ -532,4 +700,6 @@ def build_orchestrator(
         settings=settings,
         store=store,
         memory=memory,
+        audit=audit,
+        metrics=metrics,
     )

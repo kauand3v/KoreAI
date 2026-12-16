@@ -2,7 +2,9 @@
 
 :class:`SlackApprovalNotifier` posts every new approval request to
 ``SLACK_APPROVALS_CHANNEL`` and, once decided (in Slack or through the API),
-replaces the buttons with the outcome.
+replaces the buttons with the outcome. With ``SLACK_TENANT_ID`` set, only
+that tenant's requests are posted and can be decided from Slack: requests of
+other tenants never reach the workspace.
 
 :class:`SlackInteractionHandler` handles the button presses. Only users in
 ``SLACK_APPROVER_IDS`` can decide, only on messages in the approvals
@@ -31,11 +33,17 @@ logger = logging.getLogger(__name__)
 
 
 class SlackApprovalNotifier:
-    def __init__(self, client: SlackClient, channel: str):
+    def __init__(self, client: SlackClient, channel: str, *, tenant_id: str | None = None):
         self.client = client
         self.channel = channel
+        self.tenant_id = tenant_id
+
+    def serves(self, approval: Approval) -> bool:
+        return self.tenant_id is None or approval.tenant_id == self.tenant_id
 
     async def created(self, approval: Approval) -> dict[str, str] | None:
+        if not self.serves(approval):
+            return None
         text, blocks = approval_request(approval)
         posted = await self.client.post_message(self.channel, text, blocks=blocks)
         if not posted.get("ts"):
@@ -88,17 +96,23 @@ class SlackInteractionHandler:
             return
 
         decided_by = f"slack:{user}"
+        # With SLACK_TENANT_ID, only that tenant's approvals can be decided here.
+        scope = (
+            {"tenant_id": self.settings.tenant_id}
+            if self.settings.tenant_id is not None
+            else {"any_tenant": True}
+        )
         try:
             if action["action_id"] == APPROVE_ACTION:
-                await self.approvals.approve(approval_id, decided_by=decided_by, any_tenant=True)
+                await self.approvals.approve(approval_id, decided_by=decided_by, **scope)
             else:
-                await self.approvals.reject(approval_id, decided_by=decided_by, any_tenant=True)
+                await self.approvals.reject(approval_id, decided_by=decided_by, **scope)
         except ApprovalNotFoundError:
             await self._tell(channel, user, "This approval request no longer exists.")
         except ApprovalConflictError as exc:
             await self._tell(channel, user, f"Nothing done: {exc}.")
             # Show the current state instead of buttons that no longer work.
-            current = self.approvals.get(approval_id, any_tenant=True)
+            current = self.approvals.get(approval_id, **scope)
             try:
                 await self.notifier.decided(current)
             except SlackError as error:

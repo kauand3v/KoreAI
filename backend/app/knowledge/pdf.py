@@ -11,8 +11,9 @@ extract; they need OCR, which belongs to "image and document understanding"
 PDFs come from users, so parsing is bounded: the caller limits the upload
 size, :func:`extract_pdf_pages` refuses documents over ``max_pages`` and
 password-protected files, and the ingestion service runs it in a worker
-thread so a slow document does not block the event loop. Parsing is not
-sandboxed; isolated execution is planned for Phase 5.
+thread so a slow document does not block the event loop. Parsing runs in
+the backend process: the Phase 5 sandbox (:mod:`app.security.sandbox`) runs
+code written by agents, not the backend's own parsing.
 """
 
 from __future__ import annotations

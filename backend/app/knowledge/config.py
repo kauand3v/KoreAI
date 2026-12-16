@@ -20,6 +20,7 @@ from collections.abc import Mapping
 from pydantic import BaseModel, Field, SecretStr, field_validator, model_validator
 
 from app.core.llm import ModelRef
+from app.security.secrets import read_secret
 
 DEFAULT_EMBEDDING_MODEL = "ollama/nomic-embed-text"
 
@@ -58,7 +59,6 @@ class KnowledgeSettings(BaseModel):
         env = os.environ if env is None else env
         keys = {
             "qdrant_url": "QDRANT_URL",
-            "qdrant_api_key": "QDRANT_API_KEY",
             "qdrant_collection": "QDRANT_COLLECTION",
             "qdrant_timeout_seconds": "QDRANT_TIMEOUT_SECONDS",
             "embedding_model": "EMBEDDING_MODEL",
@@ -72,7 +72,9 @@ class KnowledgeSettings(BaseModel):
             "top_k": "KNOWLEDGE_TOP_K",
             "min_score": "KNOWLEDGE_MIN_SCORE",
         }
-        values = {
+        values: dict[str, object] = {
             field: value for field, key in keys.items() if (value := env.get(key, "").strip())
         }
+        if secret := read_secret("QDRANT_API_KEY", env):
+            values["qdrant_api_key"] = secret
         return cls.model_validate(values)

@@ -19,6 +19,7 @@ from pydantic import BaseModel, Field, computed_field
 from app.agents import GuardianFinding, Review
 from app.core.llm import Usage
 from app.knowledge.citations import Citation, sort_citations
+from app.observability.tracing import Span, new_trace_id
 from app.tools import ToolCallRecord, ToolCallStatus
 
 from .plan import Plan
@@ -133,6 +134,8 @@ class Run(BaseModel):
     tenant_id: str | None = None
     #: Conversation the run belongs to (conversation memory), if any.
     conversation_id: str | None = None
+    #: Who started the run: ``key:<id>``, ``shared-key``, ``slack:<user id>``...
+    created_by: str | None = None
     status: RunStatus = RunStatus.PLANNING
     plan: Plan | None = None
     tasks: list[TaskState] = Field(default_factory=list)
@@ -145,6 +148,10 @@ class Run(BaseModel):
     planning_usage: Usage = Field(default_factory=Usage)
     created_at: datetime = Field(default_factory=_now)
     finished_at: datetime | None = None
+    #: Execution trace (see app.observability.tracing). Served by
+    #: ``GET /api/v1/runs/{id}/trace``, not with the run.
+    trace_id: str = Field(default_factory=new_trace_id)
+    trace: list[Span] = Field(default_factory=list)
 
     def task(self, task_id: str) -> TaskState:
         for task in self.tasks:

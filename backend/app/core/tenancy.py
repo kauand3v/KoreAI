@@ -1,9 +1,10 @@
 """Tenant identifiers.
 
 Every knowledge and memory record belongs to exactly one tenant, and every
-read, search and delete is scoped to one tenant. In Phase 3 the tenant is
-named by the caller (``X-Tenant-ID``); binding it to an authenticated
-identity is part of Phase 5 (authentication and tenant isolation).
+read, search and delete is scoped to one tenant. The API takes the tenant
+from the authenticated principal (Phase 5, :mod:`app.api.deps`): the API
+key's tenant with ``AUTH_MODE=api_keys``, the ``X-Tenant-ID`` header with
+the shared key.
 """
 
 from __future__ import annotations

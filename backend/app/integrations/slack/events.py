@@ -4,7 +4,9 @@ For an ``app_mention`` event in one of ``SLACK_ALLOWED_CHANNELS``, the
 handler removes the mention, starts a run with the rest of the message as
 the objective (for ``SLACK_TENANT_ID``, if set), acknowledges in the thread
 and posts the result there when the run finishes. The objective goes
-through the same checks as any other (Guardian, ``RUNS_API_MAX_ACTIVE``).
+through the same checks as any other (Guardian, ``RUNS_API_MAX_ACTIVE``,
+``RUNS_MAX_ACTIVE_PER_TENANT``), and the run records the Slack user who
+started it (``created_by: slack:<user id>``).
 
 Ignored: other event types, messages from bots (including this app),
 edits and other subtypes, channels outside the allowlist, and events
@@ -41,12 +43,14 @@ class SlackEventHandler:
         orchestrator: Orchestrator,
         *,
         max_active_runs: int,
+        max_active_runs_per_tenant: int | None = None,
         remember_events: int = 1_000,
     ):
         self.settings = settings
         self.client = client
         self.orchestrator = orchestrator
         self.max_active_runs = max_active_runs
+        self.max_active_runs_per_tenant = max_active_runs_per_tenant
         self._seen: OrderedDict[str, None] = OrderedDict()
         self._remember = remember_events
 
@@ -82,7 +86,11 @@ class SlackEventHandler:
         if not objective:
             await self._say(channel, thread_ts, HELP_TEXT)
             return
-        if self.orchestrator.active_runs >= self.max_active_runs:
+        per_tenant = self.max_active_runs_per_tenant
+        if self.orchestrator.active_runs >= self.max_active_runs or (
+            per_tenant is not None
+            and self.orchestrator.active_runs_for(self.settings.tenant_id) >= per_tenant
+        ):
             await self._say(channel, thread_ts, BUSY_TEXT)
             return
 
@@ -91,7 +99,10 @@ class SlackEventHandler:
 
         try:
             run = self.orchestrator.submit(
-                objective, tenant_id=self.settings.tenant_id, on_finish=reply
+                objective,
+                tenant_id=self.settings.tenant_id,
+                on_finish=reply,
+                actor=f"slack:{user}",
             )
         except ValueError as exc:
             await self._say(channel, thread_ts, f"Could not start a run: {exc}")
