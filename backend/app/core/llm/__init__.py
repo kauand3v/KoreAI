@@ -35,7 +35,15 @@ from .errors import (
 from .providers.ollama import OllamaProvider
 from .providers.openai import OpenAIProvider
 from .router import ModelRouter, ProviderRegistry
-from .types import ChatRequest, ChatResponse, Message, ModelRef, Usage
+from .types import (
+    ChatRequest,
+    ChatResponse,
+    Message,
+    ModelRef,
+    ToolCall,
+    ToolDefinition,
+    Usage,
+)
 
 
 def build_registry(settings: LLMSettings) -> ProviderRegistry:
@@ -85,6 +93,8 @@ __all__ = [
     "ProviderResponseError",
     "ProviderUnavailableError",
     "RateLimitError",
+    "ToolCall",
+    "ToolDefinition",
     "Usage",
     "build_embedder",
     "build_registry",

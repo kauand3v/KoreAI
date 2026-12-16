@@ -38,6 +38,13 @@ Knowledge and memory (Phase 3):
 - **Task memory.** The run store records every run with its tasks, outputs
   and citations; with the SQLite store they outlive the process.
 
+Tools (Phase 4): agents granted tools call them through the tool executor
+during their task. Each task records its tool calls (``TaskState.tool_calls``)
+as they happen, also when the task fails or times out. Calls that need
+human approval are not run: they are recorded as ``pending_approval`` and
+``run.approval_requests`` lists their approvals; the run never waits for a
+decision.
+
 :meth:`Orchestrator.run` executes a run and waits for it;
 :meth:`Orchestrator.submit` starts it in the background and returns the run
 at once, so callers such as the HTTP API can poll its state.
@@ -47,6 +54,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Awaitable, Callable
 from typing import Protocol
 
 from app.agents import (
@@ -68,6 +76,7 @@ from app.agents import (
 from app.agents.guardian import describe as describe_findings
 from app.core.tenancy import validate_tenant_id
 from app.knowledge.citations import Citation, CitationRegistry
+from app.tools import ToolExecutor
 
 from .config import OrchestrationSettings
 from .plan import Plan, PlanValidationError
@@ -75,6 +84,9 @@ from .planner import Planner, PlanningError
 from .state import InMemoryRunStore, Run, RunStatus, RunStore, TaskState, TaskStatus
 
 logger = logging.getLogger(__name__)
+
+#: Called with the finished run by :meth:`Orchestrator.submit`.
+RunCallback = Callable[[Run], Awaitable[None]]
 
 
 class ConversationMemory(Protocol):
@@ -193,17 +205,40 @@ class Orchestrator:
         agent: str | None = None,
         tenant_id: str | None = None,
         conversation_id: str | None = None,
+        on_finish: RunCallback | None = None,
     ) -> Run:
         """Start a run in the background and return it immediately.
 
         Must be called from a running event loop. Follow the run through
         :attr:`store`; :meth:`aclose` cancels runs still in flight.
+        ``on_finish`` is awaited with the run once it completes or fails (not
+        when it is cancelled at shutdown, nor for a run the Guardian blocked
+        before it started, which is returned already failed); its errors are
+        logged.
         """
         run = self.create_run(objective, tenant_id=tenant_id, conversation_id=conversation_id)
         if run.status is not RunStatus.FAILED:
-            task = asyncio.create_task(self.execute(run, agent=agent), name=f"run-{run.id}")
+            work = (
+                self.execute(run, agent=agent)
+                if on_finish is None
+                else self._execute_then(run, agent, on_finish)
+            )
+            task = asyncio.create_task(work, name=f"run-{run.id}")
             self._background.add(task)
             task.add_done_callback(self._forget)
+        return run
+
+    async def _execute_then(self, run: Run, agent: str | None, on_finish: RunCallback) -> Run:
+        try:
+            await self.execute(run, agent=agent)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: S110 - execute() logged it and recorded it on the run
+            pass
+        try:
+            await on_finish(run)
+        except Exception:
+            logger.exception("run callback failed run_id=%s", run.id)
         return run
 
     def _forget(self, task: asyncio.Task[Run]) -> None:
@@ -398,7 +433,11 @@ class Orchestrator:
             inputs=inputs,
             tenant_id=run.tenant_id,
             history=history,
+            run_id=run.id,
         )
+        # The agent appends tool calls to this list as they happen, so they are
+        # part of the task (and visible while it runs) whatever its outcome.
+        state.tool_calls = task.tool_calls
         state.start()
         logger.info("task started run_id=%s task=%s agent=%s", run.id, state.id, state.agent)
         timeout = self.settings.task_timeout_seconds
@@ -463,6 +502,8 @@ def build_orchestrator(
     retriever: ChunkRetriever | None = None,
     memory: ConversationMemory | None = None,
     store: RunStore | None = None,
+    tools: ToolExecutor | None = None,
+    guardian: GuardianAgent | None = None,
 ) -> Orchestrator:
     """An orchestrator with the built-in agents on ``client``.
 
@@ -470,9 +511,15 @@ def build_orchestrator(
     only when ``browser_settings`` allows at least one domain (or a
     ``fetcher`` is given). With ``retriever`` the Researcher searches the
     tenant's documents; with ``memory`` runs can belong to conversations;
-    ``store`` replaces the in-memory run store (e.g. with task memory).
+    ``store`` replaces the in-memory run store (e.g. with task memory); with
+    ``tools`` the specialists get the tools granted to them. ``guardian``
+    replaces the one built from ``guardian_policy`` (pass the same instance
+    the tool executor uses).
     """
-    agents = AgentRegistry(build_specialists(client, retriever=retriever))
+    specialists = build_specialists(client, retriever=retriever, tools=tools)
+    if tools is not None:
+        tools.check_agents([agent.name for agent in specialists])
+    agents = AgentRegistry(specialists)
     if fetcher is None and browser_settings is not None and browser_settings.enabled:
         fetcher = SafeFetcher(browser_settings)
     if fetcher is not None:
@@ -481,7 +528,7 @@ def build_orchestrator(
         agents,
         Planner(client),
         reviewer=ReviewerAgent(client),
-        guardian=GuardianAgent(guardian_policy),
+        guardian=guardian or GuardianAgent(guardian_policy),
         settings=settings,
         store=store,
         memory=memory,

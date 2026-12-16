@@ -26,13 +26,10 @@ allowlist is the main control.
 
 from __future__ import annotations
 
-import asyncio
 import html as html_lib
-import ipaddress
 import os
 import re
-import socket
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Mapping
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlsplit
 
@@ -40,10 +37,9 @@ import httpx
 from pydantic import BaseModel, Field, field_validator
 
 from app.core.llm import ChatRequest, LLMError, Message, ModelRef
+from app.core.net import Resolver, UnsafeHostError, ensure_public_host, system_resolver
 
 from .base import Agent, AgentError, AgentResult, AgentTask, ChatClient
-
-Resolver = Callable[[str], Awaitable[list[str]]]
 
 _URL = re.compile(r"https?://[^\s<>\"'`]+", re.IGNORECASE)
 _MAX_REDIRECTS = 3
@@ -102,11 +98,6 @@ class Page(BaseModel):
     truncated: bool = False
 
 
-async def system_resolver(host: str) -> list[str]:
-    infos = await asyncio.get_running_loop().getaddrinfo(host, None, type=socket.SOCK_STREAM)
-    return sorted({info[4][0] for info in infos})
-
-
 class SafeFetcher:
     def __init__(
         self,
@@ -142,14 +133,9 @@ class SafeFetcher:
         if not host or not self.is_allowed_host(host):
             raise BrowserError(f"host {host!r} is not in the allowed domains")
         try:
-            addresses = await self._resolve(host)
-        except OSError as exc:
-            raise BrowserError(f"cannot resolve {host!r}") from exc
-        if not addresses:
-            raise BrowserError(f"cannot resolve {host!r}")
-        for address in addresses:
-            if not ipaddress.ip_address(address.split("%")[0]).is_global:
-                raise BrowserError(f"host {host!r} resolves to a non-public address")
+            await ensure_public_host(host, self._resolve)
+        except UnsafeHostError as exc:
+            raise BrowserError(str(exc)) from exc
 
     async def fetch(self, url: str) -> Page:
         current = url

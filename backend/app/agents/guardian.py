@@ -10,9 +10,13 @@ by prompt injection. It checks:
   credentials and private keys (so a secret that shows up in an answer is
   not forwarded to another provider or stored in a run) and the same
   blocked patterns.
+- **Tool data** (Phase 4), through :meth:`GuardianAgent.check_tool_data`:
+  the arguments of every tool call before it runs or is held for approval
+  (so an agent cannot send a credential it saw to an external system), and
+  every tool result before the model sees it. Same rules as outputs.
 
-Tenant-aware policies, tool permissions and human approval belong to later
-phases (4 and 5) and are not implemented here.
+Tool permissions and human approval are enforced by the tool executor
+(:mod:`app.tools`); tenant-aware policies belong to Phase 5.
 """
 
 from __future__ import annotations
@@ -37,11 +41,20 @@ SECRET_PATTERNS: dict[str, re.Pattern[str]] = {
 }
 
 
+_Target = Literal["objective", "output", "tool_arguments", "tool_result"]
+_NOUNS: dict[str, str] = {
+    "objective": "objective",
+    "output": "output",
+    "tool_arguments": "tool call",
+    "tool_result": "tool result",
+}
+
+
 class GuardianFinding(BaseModel):
     """One rule that matched. Every finding blocks; it never contains the matched text."""
 
     rule: str
-    target: Literal["objective", "output"]
+    target: _Target
     detail: str
     task_id: str | None = None
 
@@ -102,6 +115,20 @@ class GuardianAgent:
         return findings
 
     def check_output(self, text: str, *, task_id: str | None = None) -> list[GuardianFinding]:
+        return self._check_data(text, "output", task_id)
+
+    def check_tool_data(
+        self,
+        text: str,
+        *,
+        target: Literal["tool_arguments", "tool_result"],
+        task_id: str | None = None,
+    ) -> list[GuardianFinding]:
+        """Check the arguments of a tool call, or a tool's result."""
+        return self._check_data(text, target, task_id)
+
+    def _check_data(self, text: str, target: _Target, task_id: str | None) -> list[GuardianFinding]:
+        noun = _NOUNS[target]
         findings: list[GuardianFinding] = []
         if self.policy.detect_secrets:
             for label, pattern in SECRET_PATTERNS.items():
@@ -109,22 +136,22 @@ class GuardianAgent:
                     findings.append(
                         GuardianFinding(
                             rule="secret_detected",
-                            target="output",
-                            detail=f"output contains what looks like a {label}",
+                            target=target,
+                            detail=f"{noun} contains what looks like a {label}",
                             task_id=task_id,
                         )
                     )
-        findings.extend(self._blocked_findings(text, "output", task_id))
+        findings.extend(self._blocked_findings(text, target, task_id))
         return findings
 
     def _blocked_findings(
-        self, text: str, target: Literal["objective", "output"], task_id: str | None
+        self, text: str, target: _Target, task_id: str | None
     ) -> list[GuardianFinding]:
         return [
             GuardianFinding(
                 rule="blocked_pattern",
                 target=target,
-                detail=f"{target} matches blocked pattern #{index + 1}",
+                detail=f"{_NOUNS[target]} matches blocked pattern #{index + 1}",
                 task_id=task_id,
             )
             for index, pattern in enumerate(self._blocked)

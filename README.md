@@ -230,7 +230,7 @@ flowchart TB
 7. The orchestration engine consolidates the results.
 8. The final response is returned through the gateway as JSON or a streamed response.
 
-> The diagram above describes the intended platform architecture. It is **not implemented yet** as drawn: today the repository contains a FastAPI backend with a model provider abstraction, the agent runtime, document retrieval and memory, an initial Control Center, and experimental prototypes (see [Current Features](#current-features) and [Development Status](#development-status)). The target platform additionally introduces a dedicated Control Center, Slack integration, an explicit Reviewer stage, and a consolidated FastAPI backend — see the roadmap and target structure below.
+> The diagram above describes the intended platform architecture. It is **not implemented yet** as drawn: today the repository contains a FastAPI backend with a model provider abstraction, the agent runtime, document retrieval and memory, controlled tools with human approval, a Slack integration, an initial Control Center, and experimental prototypes (see [Current Features](#current-features) and [Development Status](#development-status)). The target platform additionally introduces a dedicated Control Center, Slack integration, an explicit Reviewer stage, and a consolidated FastAPI backend — see the roadmap and target structure below.
 
 ## Current Features
 
@@ -243,14 +243,14 @@ flowchart TB
 - `GET /health` liveness endpoint returning service name, version, environment and timestamp.
 - Settings loaded from environment variables and an optional `.env` file (Pydantic Settings).
 - Request timing middleware: logs each request and returns its duration in the `X-Process-Time-Ms` header.
-- Package layout from the target structure (`api`, `core`, `agents`, `orchestration`, `knowledge`, `memory`, `tools`, `integrations`, `security`, `observability`). `tools`, `integrations` and `security` are documented placeholders for later phases, with no functionality.
+- Package layout from the target structure (`api`, `core`, `agents`, `orchestration`, `knowledge`, `memory`, `tools`, `integrations`, `security`, `observability`). `security` is a documented placeholder for Phase 5, with no functionality.
 - Smoke tests with `pytest` for the health endpoint, settings and package layout.
-- Model provider abstraction (`app/core/llm/`): `LLMProvider` interface, Ollama and OpenAI (Chat Completions) adapters, model selection by `<provider>/<model>`, ordered fallback on outages, timeouts, rate limits and auth errors, and per-call logging of model, latency and token counts. It is not exposed through an HTTP endpoint yet.
+- Model provider abstraction (`app/core/llm/`): `LLMProvider` interface, Ollama and OpenAI (Chat Completions) adapters, model selection by `<provider>/<model>`, ordered fallback on outages, timeouts, rate limits and auth errors, per-call logging of model, latency and token counts, and provider-neutral tool calling (tool definitions, tool calls and tool results translated for both adapters). It is not exposed through an HTTP endpoint yet.
 
 ### Agent runtime (`backend/app/agents/`, `backend/app/orchestration/`)
 
 - Agent execution interface: `Agent.run(AgentTask) -> AgentResult`, and `LLMAgent`, which completes a task with one LLM call through the model router.
-- Built-in Researcher, Analyst, Developer and Creative agents. They have no tools, retrieval or code execution yet and their prompts say so.
+- Built-in Researcher, Analyst, Developer and Creative agents. None executes code. Each can use only the tools granted to it (Phase 4, below); agents without a grant have no tools and their prompts say so.
 - Task planning: the Planner asks the LLM for a JSON plan (tasks, agents, dependencies), validates it (known agents, unique ids, no missing or circular dependencies, task limit) and asks once more if it is invalid.
 - Orchestration engine: single-agent execution (one named agent, no planning) and multi-agent execution of a plan, where independent tasks run concurrently up to `MAX_PARALLEL_AGENTS`, each task gets the outputs of the tasks it depends on, and each task has a time limit.
 - Execution state: runs and tasks move through checked status transitions (planning, running, reviewing, completed, failed; pending, running, succeeded, failed, skipped) with timestamps, outputs, errors and token usage, kept in an in-memory store.
@@ -275,6 +275,18 @@ flowchart TB
 - Both are **off by default** (`MEMORY_ENABLED`, `KNOWLEDGE_ENABLED`) and use the runs API key. SQLite is the persistence layer (`SQLITE_PATH`).
 - Tests mock LLMs and embeddings; an integration test runs against a real Qdrant in CI.
 
+### Tools and integrations (`backend/app/tools/`, `backend/app/integrations/`)
+
+- Controlled tool registry: every tool has a name (`<connector>.<operation>`), a description, a JSON Schema for its arguments (checked when configured) and an access level (`read` or `write`).
+- Tool execution boundary: every call is checked for permission, validated against the schema, checked by the Guardian (credentials and blocked patterns in arguments, results and errors), run within a time limit and capped in size. At most `TOOL_MAX_CALLS_PER_TASK` calls per agent task. Agents call tools through native tool calling (OpenAI and Ollama), and each task records every call and its outcome.
+- Tool permissions: a tools file grants tools to agents (`"analyst": ["crm.*"]`); agents without a grant have no tools, and grants that match nothing stop the backend at startup. The planner sees which agent has which tools.
+- Approval flows: `write` tools need a human approval by default (overridable per tool). A held call is not run: it becomes an approval request (SQLite) that is approved or rejected through `/api/v1/approvals` or Slack buttons; approving runs the tool with the stored arguments after checking them again, once even if two people approve at once. Requests expire; runs never wait for a decision.
+- REST API tools and business application connectors: each connector (a CRM, a document service, a developer tool or another business application) is declared in the tools file with its base URL, credentials read from an environment variable, and its operations. The model only fills arguments; path parameters are encoded, private addresses are refused unless allowed, credentials need https, redirects are not followed. No vendor-specific connector is built in.
+- Slack integration: `slack.post_message` (approval by default) and `slack.read_messages` tools limited to allowed channels; mentioning the app in an allowed channel starts a run and posts the result in the thread; approval requests posted with Approve / Reject buttons that only listed approvers can press. Requests from Slack are checked against the signing secret. The Slack app manifest is in `integrations/slack/`.
+- `GET /api/v1/tools` lists tools, schemas, approval rules and which agents may call them.
+- **Off by default** (`TOOLS_ENABLED`, `SLACK_*`); needs the runs API and uses its key.
+- Tests use fake tools, mocked HTTP for connectors and the Slack Web API, a fake DNS resolver and scripted LLMs; no test calls Slack, a connector or a model.
+
 ### Control Center (`frontend/`)
 
 - Next.js + React + TypeScript + TailwindCSS app.
@@ -286,12 +298,12 @@ flowchart TB
 ### Infrastructure and CI
 
 - Dockerfiles for the backend and the Control Center (non-root, with health checks).
-- Docker Compose stack in `infrastructure/compose/`: backend (with a volume for its SQLite data), Control Center, Qdrant, Postgres, and Ollama as an opt-in profile.
+- Docker Compose stack in `infrastructure/compose/`: backend (with a volume for its SQLite data and a read-only `config/` folder for the tools file), Control Center, Qdrant, Postgres, and Ollama as an opt-in profile.
 - GitHub Actions workflow: backend lint (ruff) and tests (pytest, Python 3.11 and 3.12), frontend lint, typecheck, tests and build, compose validation and image builds.
 
 ### Not implemented yet
 
-User authentication and binding tenants to users, JavaScript rendering in the Browser agent, document formats other than PDF, OCR, Graph RAG, episodic memory, the tool registry, sandboxed code execution, rate limiting, the API gateway and the WebSocket interface are **planned**, not implemented. See the [Roadmap](#roadmap).
+User authentication and binding tenants to users, tenant-level tool permissions, JavaScript rendering in the Browser agent, document formats other than PDF, OCR, Graph RAG, episodic memory, database tools, vendor-specific connectors, the marketplace, third-party agent integrations, sandboxed code execution, rate limiting, the API gateway and the WebSocket interface are **planned**, not implemented. See the [Roadmap](#roadmap).
 
 ## Tech Stack
 
@@ -307,7 +319,7 @@ User authentication and binding tenants to users, JavaScript rendering in the Br
 | Code Isolation | gVisor | Isolated code execution environment |
 | Infrastructure | Docker, Docker Compose | Reproducible deployment |
 
-> This table describes the target stack. In use today: Python 3.11+, FastAPI, Pydantic, pypdf and pytest in `backend/`, Qdrant for document vectors, SQLite as the initial persistence layer, Ollama or OpenAI for models and embeddings, and Next.js for the Control Center. Everything else is planned or exists only in prototypes. Technology choices will evolve as implementation and performance requirements become clearer. Planned additions include PostgreSQL persistence and an optional Go gateway.
+> This table describes the target stack. In use today: Python 3.11+, FastAPI, Pydantic, pypdf, jsonschema and pytest in `backend/`, Qdrant for document vectors, SQLite as the initial persistence layer, Ollama or OpenAI for models and embeddings, and Next.js for the Control Center. Everything else is planned or exists only in prototypes. Technology choices will evolve as implementation and performance requirements become clearer. Planned additions include PostgreSQL persistence and an optional Go gateway.
 
 ## Initial Use Case: Document Intelligence
 
@@ -327,7 +339,7 @@ This initial use case provides a concrete environment for developing and testing
 
 ## Quick Start
 
-What runs today: the FastAPI backend (`/health`, and when enabled the agent runtime, document knowledge and memory APIs) and the Control Center, a status page that shows the backend health. The fastest way to start both is Docker Compose; you can also run each part by hand.
+What runs today: the FastAPI backend (`/health`, and when enabled the agent runtime, document knowledge, memory, tools and approvals APIs, and the Slack integration) and the Control Center, a status page that shows the backend health. The fastest way to start both is Docker Compose; you can also run each part by hand.
 
 ### Prerequisites
 
@@ -453,6 +465,23 @@ curl -X POST localhost:8000/api/v1/runs "${H[@]}" -H 'content-type: application/
 
 The finished run's `output` cites passages as `[S1]`, and `citations` gives the document, page and text of each. See [`backend/README.md`](backend/README.md#knowledge-and-memory-appknowledge-appmemory) for conversations and the other endpoints.
 
+### 6. Optional: let agents use tools, with approval
+
+Declare your connectors and grants, set their secrets, and enable tools (`TOOLS_ENABLED=true`, with the runs API on):
+
+```bash
+cp backend/tools.example.json infrastructure/compose/config/tools.json        # edit: base URL, operations, grants
+cp infrastructure/compose/connectors.env.example infrastructure/compose/connectors.env   # CRM_API_TOKEN=...
+
+curl localhost:8000/api/v1/tools -H "X-API-Key: $RUNS_API_KEY"                 # what agents can call
+curl -X POST localhost:8000/api/v1/runs "${H[@]}" -H 'content-type: application/json' \
+  -d '{"objective": "Add a note to the Acme contact: proposal sent today"}'
+curl "localhost:8000/api/v1/approvals?status=pending" "${H[@]}"                 # the held write
+curl -X POST localhost:8000/api/v1/approvals/<id>/approve "${H[@]}"              # runs it now
+```
+
+For Slack (mentions, Slack tools, approval buttons), see [`integrations/slack/README.md`](integrations/slack/README.md).
+
 ## Environment Variables
 
 Used by the backend today:
@@ -504,6 +533,21 @@ Knowledge and memory (Phase 3; both need `RUNS_API_ENABLED` and use its key):
 | `KNOWLEDGE_MAX_UPLOAD_BYTES` / `KNOWLEDGE_MAX_PAGES` / `KNOWLEDGE_MAX_CHUNKS` | Limits per document | `20971520` / `500` / `5000` |
 | `KNOWLEDGE_MAX_ACTIVE_INGESTIONS` | Documents processed at the same time | `2` |
 | `KNOWLEDGE_TOP_K` / `KNOWLEDGE_MIN_SCORE` | Passages retrieved per query / lowest score kept | `5` / none |
+
+Tools and integrations (Phase 4; tools need `RUNS_API_ENABLED` and use its key):
+
+| Variable | Purpose | Default |
+|---|---|---|
+| `TOOLS_ENABLED` | Tools for agents, `/api/v1/tools` and `/api/v1/approvals` | `false` |
+| `TOOLS_CONFIG_PATH` | Tools file: connectors, per-agent permissions, approval overrides | `tools.json` |
+| `TOOL_TIMEOUT_SECONDS` / `TOOL_MAX_CALLS_PER_TASK` / `TOOL_MAX_RESULT_CHARS` | Limits per call / per task / per result | `30` / `5` / `8000` |
+| `TOOL_APPROVAL_TTL_SECONDS` | How long an approval request stays open | `86400` |
+| *(named in the tools file)* | Credentials of each REST connector, e.g. `CRM_API_TOKEN` | none |
+| `SLACK_BOT_TOKEN` / `SLACK_SIGNING_SECRET` | Slack app bot token (`xoxb-`) / signing secret | none |
+| `SLACK_ALLOWED_CHANNELS` | Channel ids (optionally `id:name`) the app may read, post to and answer in | none |
+| `SLACK_EVENTS_ENABLED` / `SLACK_TENANT_ID` | Mentions start runs / tenant of those runs | `false` / none |
+| `SLACK_APPROVALS_CHANNEL` / `SLACK_APPROVER_IDS` | Approval requests with buttons / Slack users who may decide | none |
+| `SLACK_TIMEOUT_SECONDS` | Per-request timeout to the Slack Web API | `10` |
 
 Used by the Control Center (`frontend/`):
 
@@ -564,11 +608,11 @@ KoreAI is being developed incrementally. The following capabilities are planned 
 
 ### Phase 4 — Tools and Integrations
 
-- [ ] Implement a controlled tool registry.
-- [ ] Implement REST API tools.
-- [ ] Develop Slack integration.
-- [ ] Add external business application connectors.
-- [ ] Implement tool permissions and approval flows.
+- [x] Implement a controlled tool registry (JSON Schema inputs, access levels, execution limits, Guardian checks).
+- [x] Implement REST API tools.
+- [x] Develop Slack integration (tools, mentions as an entry point, approval buttons).
+- [x] Add external business application connectors (declared REST connectors; no vendor-specific connectors yet).
+- [x] Implement tool permissions and approval flows (per-agent grants; approvals through the API or Slack).
 - [ ] Marketplace for custom agents and tools.
 - [ ] Third-party agent integrations.
 
@@ -608,13 +652,16 @@ The current repository organization:
 
 ```text
 KoreAI/
-├── backend/            # FastAPI backend (LLM layer, agent runtime, knowledge, memory; see backend/README.md)
-│   ├── app/            # api, core, agents, orchestration, knowledge, memory, observability + placeholders
-│   ├── tests/          # pytest (LLMs and embeddings mocked; one Qdrant integration test)
+├── backend/            # FastAPI backend (LLM layer, agent runtime, knowledge, memory, tools; see backend/README.md)
+│   ├── app/            # api, core, agents, orchestration, knowledge, memory, tools, integrations, observability + security placeholder
+│   ├── tests/          # pytest (LLMs, embeddings, HTTP and Slack mocked; one Qdrant integration test)
+│   ├── tools.example.json  # example tools file (connectors, permissions)
 │   └── pyproject.toml
 ├── frontend/           # Control Center (Next.js); /dashboard keeps the earlier prototype
+├── integrations/
+│   └── slack/          # Slack app manifest and setup (the code is in backend/app/integrations/slack)
 ├── infrastructure/
-│   └── compose/        # docker-compose.yml: backend, frontend, Qdrant, Postgres, optional Ollama
+│   └── compose/        # docker-compose.yml: backend, frontend, Qdrant, Postgres, optional Ollama; config/ for tools.json
 ├── prototypes/         # Experimental prototypes, not wired into the backend
 │   ├── kore-ai/        # proxy, .kore policy parser, Go proxy, Guardian security modules
 │   └── docker/         # early Docker/Redis files

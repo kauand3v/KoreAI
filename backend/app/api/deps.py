@@ -13,6 +13,7 @@ from app.core.tenancy import TENANT_ID_PATTERN
 from app.knowledge import KnowledgeService
 from app.memory import ConversationStore
 from app.orchestration import Orchestrator
+from app.tools import Tooling
 
 _api_key = APIKeyHeader(name="X-API-Key", auto_error=False)
 
@@ -65,3 +66,7 @@ def get_knowledge(request: Request) -> KnowledgeService:
 
 def get_conversations(request: Request) -> ConversationStore:
     return request.app.state.conversations
+
+
+def get_tooling(request: Request) -> Tooling:
+    return request.app.state.tooling

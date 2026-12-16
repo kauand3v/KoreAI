@@ -41,6 +41,12 @@ class Settings(BaseSettings):
     # SQLite file for the document registry, conversations and runs.
     sqlite_path: str = "data/koreai.db"
 
+    # Phase 4. TOOLS_ENABLED: agents may call the tools granted to them in the
+    # tools file (app.tools.config), approval requests are kept in SQLite and
+    # decided through /api/v1/approvals (same API key) or Slack. Builds on the
+    # runs API.
+    tools_enabled: bool = False
+
     @field_validator("log_level", mode="before")
     @classmethod
     def _normalize_log_level(cls, value: object) -> object:
@@ -57,6 +63,7 @@ class Settings(BaseSettings):
         for flag, enabled in (
             ("MEMORY_ENABLED", self.memory_enabled),
             ("KNOWLEDGE_ENABLED", self.knowledge_enabled),
+            ("TOOLS_ENABLED", self.tools_enabled),
         ):
             if enabled and not self.runs_api_enabled:
                 raise ValueError(f"{flag} requires RUNS_API_ENABLED (it uses the same API key)")

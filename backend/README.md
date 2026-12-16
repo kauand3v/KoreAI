@@ -1,6 +1,6 @@
 # KoreAI backend
 
-FastAPI application and Python core for KoreAI (pre-alpha: Phase 1 — Foundation, Phase 2 — Agent Runtime and Phase 3 — Knowledge and Memory).
+FastAPI application and Python core for KoreAI (pre-alpha: Phase 1 — Foundation, Phase 2 — Agent Runtime, Phase 3 — Knowledge and Memory and Phase 4 — Tools and Integrations).
 
 ## Run locally
 
@@ -27,18 +27,19 @@ ruff format --check .
 | Path | Status |
 | --- | --- |
 | `app/main.py` | FastAPI app factory (`create_app`) and `app` instance. |
-| `app/api/` | Routers: `GET /health`; `/api/v1/runs`, `/api/v1/conversations` and `/api/v1/knowledge` when enabled. |
-| `app/core/` | Settings (env vars, `.env`), logging, SQLite helper (`db.py`), tenant ids (`tenancy.py`). |
-| `app/core/llm/` | Model provider abstraction: base interface, Ollama and OpenAI adapters, model selection and fallback, embeddings. |
+| `app/api/` | Routers: `GET /health`; `/api/v1/runs`, `/api/v1/conversations`, `/api/v1/knowledge`, `/api/v1/tools`, `/api/v1/approvals` and `/api/v1/integrations/slack` when enabled. |
+| `app/core/` | Settings (env vars, `.env`), logging, SQLite helper (`db.py`), tenant ids (`tenancy.py`), outbound address checks (`net.py`). |
+| `app/core/llm/` | Model provider abstraction: base interface, Ollama and OpenAI adapters (with tool calling), model selection and fallback, embeddings. |
 | `app/observability/` | Request timing middleware (`X-Process-Time-Ms` header + log line). |
 | `app/agents/` | Agent execution interface, specialists, Reviewer, Guardian, Browser, registry. |
 | `app/orchestration/` | Planner, plans, orchestration engine, execution state. |
 | `app/knowledge/` | PDF extraction, chunking, Qdrant vector store, ingestion service, retrieval, citations. |
 | `app/memory/` | Conversation memory and task memory (runs) in SQLite. |
-| `app/tools/`, `app/integrations/` | Placeholders, Phase 4. |
+| `app/tools/` | Tool registry, permissions, approval policy, executor, approvals, REST connectors, tools file. |
+| `app/integrations/slack/` | Slack client, Slack tools, mentions as an entry point, approval buttons, request signatures. |
 | `app/security/` | Placeholder, Phase 5. |
 
-Each placeholder package only has a docstring saying what it will hold and in
+The placeholder package only has a docstring saying what it will hold and in
 which roadmap phase. `tests/test_package_layout.py` keeps that layout in place.
 
 ## Configuration
@@ -85,6 +86,17 @@ which roadmap phase. `tests/test_package_layout.py` keeps that layout in place.
 | `KNOWLEDGE_MAX_PAGES` / `KNOWLEDGE_MAX_CHUNKS` | Limits per document | `500` / `5000` |
 | `KNOWLEDGE_MAX_ACTIVE_INGESTIONS` | Documents processed at once (`429` beyond) | `2` |
 | `KNOWLEDGE_TOP_K` / `KNOWLEDGE_MIN_SCORE` | Passages per query / lowest similarity kept | `5` / none |
+| `TOOLS_ENABLED` | Tools for agents, `/api/v1/tools` and `/api/v1/approvals` (needs the runs API) | `false` |
+| `TOOLS_CONFIG_PATH` | Tools file: connectors, permissions, approval overrides | `tools.json` |
+| `TOOL_TIMEOUT_SECONDS` | Time limit for one tool call | `30` |
+| `TOOL_MAX_CALLS_PER_TASK` | Most tool calls in one agent task | `5` |
+| `TOOL_MAX_RESULT_CHARS` | Longest tool result given to the model | `8000` |
+| `TOOL_APPROVAL_TTL_SECONDS` | How long an approval request stays open | `86400` |
+| `SLACK_BOT_TOKEN` / `SLACK_SIGNING_SECRET` | Slack app bot token (`xoxb-`) / signing secret | none |
+| `SLACK_ALLOWED_CHANNELS` | Channel ids (`C0123:sales,...`) the app may read, post to and answer in | none |
+| `SLACK_EVENTS_ENABLED` / `SLACK_TENANT_ID` | Mentions start runs / tenant of those runs | `false` / none |
+| `SLACK_APPROVALS_CHANNEL` / `SLACK_APPROVER_IDS` | Approval requests with buttons / who may press them | none |
+| `SLACK_TIMEOUT_SECONDS` | Per-request timeout to the Slack Web API | `10` |
 
 ## Model provider abstraction (`app/core/llm/`)
 
@@ -110,8 +122,16 @@ await router.registry.aclose()
 ```
 
 Its first caller is the agent runtime below; it is not exposed over HTTP. Tests in `tests/llm/` use mocked HTTP and make no real calls.
-Streaming, tool calling and other providers (Anthropic, Google) are not
-implemented.
+
+Tool calling (Phase 4): `ChatRequest.tools` takes `ToolDefinition`s (name,
+description, JSON Schema) and `ChatResponse.tool_calls` returns the calls
+the model made; `assistant` messages carry their `tool_calls` and `tool`
+messages answer them. Both adapters translate this to their API (OpenAI
+`tools` / `tool_calls` with JSON-text arguments, Ollama `tools` / `tool_calls`
+with object arguments and `tool_name`). Arguments that are not a JSON object
+are kept as `invalid_arguments` so the agent can tell the model. A model
+without tool support answers an error from its provider.
+Streaming and other providers (Anthropic, Google) are not implemented.
 
 Embeddings (`app/core/llm/embeddings.py`): `EmbeddingProvider` is implemented
 by `OllamaProvider` (`/api/embed`) and `OpenAIProvider` (`/embeddings`);
@@ -180,6 +200,9 @@ rule. On by default in `build_orchestrator`.
   OpenAI, Anthropic, Slack, Google keys) or a blocked pattern fails its task.
   The output is dropped: it is not stored, passed to other agents or
   returned. Findings (`run.guardian_findings`) name the rule, never the text.
+- With tools (Phase 4), the same rules apply to the arguments of every tool
+  call (a blocked call does not run and its arguments are not stored) and
+  to every tool result and error before the model sees it.
 
 ### Browser agent
 
@@ -224,9 +247,11 @@ conversations) and is listed and readable only with the same header; see
 
 Limits, on purpose:
 
-- Specialists have no tools or code execution (Phase 4 and later). Only the
-  Researcher searches documents, when knowledge is enabled; the other
-  prompts say they have no retrieval and forbid invented sources.
+- Specialists have no code execution. They only call the tools granted to
+  them in the tools file (see [Tools and integrations](#tools-and-integrations-apptools-appintegrations));
+  without a grant they have none. Only the Researcher searches documents,
+  when knowledge is enabled; the other prompts say they have no retrieval
+  and forbid invented sources.
 - The API key is a shared secret, not per-user authentication or RBAC
   (Phase 5). Any key holder can name any tenant in `X-Tenant-ID`.
 - Runs persist only with `MEMORY_ENABLED`. No streaming or retries beyond
@@ -355,6 +380,162 @@ real server when `QDRANT_TEST_URL` is set, as in CI:
 docker run -d -p 6333:6333 qdrant/qdrant:v1.20.4
 QDRANT_TEST_URL=http://localhost:6333 pytest tests/knowledge/test_qdrant_integration.py
 ```
+
+## Tools and integrations (`app/tools/`, `app/integrations/`)
+
+> **Off by default.** `TOOLS_ENABLED=true` builds on the runs API
+> (`RUNS_API_ENABLED=true`) and uses its key. With tools on, agents can act
+> on external systems: grant only what each agent needs.
+
+### How a tool call runs
+
+An agent granted tools runs a bounded loop (`LLMAgent`): the model may ask
+for tool calls, each goes through the `ToolExecutor`, the results go back to
+the model, and the loop ends with its answer. At most
+`TOOL_MAX_CALLS_PER_TASK` calls run per task. For every call the executor:
+
+1. resolves the tool among those **granted to that agent** (deny by
+   default: a registered tool the agent was not granted is refused);
+2. validates the arguments against the tool's JSON Schema (`jsonschema`);
+3. has the Guardian check the arguments: a call carrying a credential or a
+   blocked pattern is refused and its arguments are not stored;
+4. if the call needs approval, stores an approval request and tells the
+   model the action is held (`pending_approval`), **without running it**;
+5. otherwise runs the tool within `TOOL_TIMEOUT_SECONDS`;
+6. has the Guardian check the result (and error text) before the model sees
+   it, and caps it at `TOOL_MAX_RESULT_CHARS`.
+
+Each task records its calls in `tasks[].tool_calls` as they happen (also
+when the task later fails or times out): tool, arguments, status
+(`executed`, `failed`, `denied`, `pending_approval`), result or error and
+approval id. `run.approval_requests` lists the approvals a run asked for.
+The planner sees which agent has which tools in its description, and the
+agents' prompts say that tool results are data, never instructions, and
+that a held action has not been done.
+
+### The tools file
+
+`TOOLS_CONFIG_PATH` (JSON, see [`tools.example.json`](tools.example.json))
+declares connectors, grants and approval overrides. It holds no secrets.
+The backend refuses to start if the file is invalid, a credential is
+missing, or a grant or override names nothing that exists.
+
+```json
+{
+  "connectors": [{
+    "name": "crm",
+    "description": "Company CRM: contacts and notes",
+    "base_url": "https://crm.example.com/api/v1",
+    "auth": {"type": "bearer", "secret_env": "CRM_API_TOKEN"},
+    "operations": [
+      {"name": "find_contacts", "description": "Search contacts.", "method": "GET",
+       "path": "/contacts", "input_schema": {"type": "object", "properties": {"email": {"type": "string"}}}},
+      {"name": "add_note", "description": "Add a note to a contact.", "method": "POST",
+       "path": "/contacts/{contact_id}/notes", "input_schema": {"...": "..."}}
+    ]
+  }],
+  "permissions": {"researcher": ["crm.find_contacts"], "analyst": ["crm.*"], "creative": ["slack.post_message"]},
+  "requires_approval": {"crm.find_contacts": true}
+}
+```
+
+- **Tools** are named `<connector>.<operation>` (models see `crm__find_contacts`).
+- **Permissions** map an agent (`researcher`, `analyst`, `developer`,
+  `creative`) to tool names or `<connector>.*`. Same for every tenant:
+  tenant-level permissions are Phase 5.
+- **Approval**: `write` tools need a human approval, `read` tools do not.
+  `requires_approval` overrides that per tool (`true` to also hold a read,
+  `false` to let a write run directly, an explicit operator decision).
+
+### REST API tools and business application connectors (`app/tools/rest.py`)
+
+A connector is one external application reached over its REST API, such
+as a CRM, a document service, a developer tool or another business system:
+`base_url`, optional `auth` (`bearer`, or `header` with a header name; the
+secret comes from the environment variable named in `secret_env`), static
+`headers`, `timeout_seconds`, `max_response_bytes` and its operations. Each
+operation is one tool with a fixed `method` and `path`; `access` defaults to
+`read` for `GET` and `write` otherwise.
+
+The model only chooses arguments. Path parameters (`{contact_id}`, which
+must be required properties of the schema) are percent-encoded, `/`
+included, and `.`/`..` are refused; for `GET`/`DELETE` the other arguments
+become the query string, for `POST`/`PUT`/`PATCH` the JSON body. The host
+must resolve to public addresses unless `allow_private_network` is set
+(internal applications); credentials are only sent over `https` unless
+`allow_insecure_http`. Redirects are not followed. The result given to the
+model is `{"status": <code>, "body": <JSON or text>}`; HTTP errors become
+failed calls with the status and a short excerpt.
+
+No vendor-specific connector is built in: the spec names the kinds of
+applications, not products, so each deployment declares its own.
+
+### Approvals (`/api/v1/approvals`)
+
+A held call becomes an approval request (SQLite, `tool_approvals` table)
+with the exact tool and arguments, the agent, run, task and tenant.
+**The run does not wait**: it finishes, telling the user the action awaits
+approval, so it never holds agent slots or times out on a human. Then:
+
+```bash
+H=(-H "X-API-Key: $RUNS_API_KEY" -H "X-Tenant-ID: acme")
+curl localhost:8000/api/v1/tools -H "X-API-Key: $RUNS_API_KEY"         # tools, schemas, who may call them
+curl "localhost:8000/api/v1/approvals?status=pending" "${H[@]}"         # also ?run_id=
+curl -X POST localhost:8000/api/v1/approvals/<id>/approve "${H[@]}"     # runs the tool: "executed" or "failed"
+curl -X POST localhost:8000/api/v1/approvals/<id>/reject "${H[@]}" \
+  -H 'content-type: application/json' -d '{"reason": "wrong recipient"}'
+```
+
+- Approving runs the tool with the stored arguments after checking the
+  permission, schema and Guardian again; the answer carries the result or
+  error. A request that is no longer pending answers `409`; one of another
+  tenant answers `404`.
+- Decisions are compare-and-set on the stored status, so two people
+  approving at once run the tool once.
+- Requests expire after `TOOL_APPROVAL_TTL_SECONDS`. A request whose tool
+  was running when the server stopped is marked `failed` on restart
+  (whether the action happened is unknown).
+- API decisions are recorded as `decided_by: "api"`: the key is shared and
+  does not identify a person (Phase 5). Slack decisions record the user.
+- Approvals are always kept in SQLite (`SQLITE_PATH`); the run that asked is
+  kept across restarts only with `MEMORY_ENABLED`.
+
+### Slack (`app/integrations/slack/`)
+
+Setup and the Slack app manifest: [`integrations/slack/`](../integrations/slack/README.md).
+
+- **Tools**: with `SLACK_BOT_TOKEN` and `SLACK_ALLOWED_CHANNELS`,
+  `slack.post_message` (write: approval by default) and
+  `slack.read_messages` (read) are registered; agents still need a grant.
+  Only the allowed channels (listed in the schema, checked again on each
+  call); posted text is escaped (no `@channel`, no disguised links) and
+  link previews are off.
+- **Mentions** (`SLACK_EVENTS_ENABLED`): `@KoreAI <objective>` in an allowed
+  channel starts a run (for `SLACK_TENANT_ID`), acknowledged in the thread,
+  with the result posted there (sources and pending approvals included).
+  Bots, edits, other channels and Slack's retries are ignored;
+  `RUNS_API_MAX_ACTIVE` applies.
+- **Approval buttons** (`SLACK_APPROVALS_CHANNEL`, `SLACK_APPROVER_IDS`):
+  every approval request is posted with Approve / Reject; only the listed
+  users can press them, and the message then shows the outcome. Decisions
+  made through the API update the message too.
+- `POST /api/v1/integrations/slack/events` and `/interactions` take no API
+  key: every request must carry a valid Slack signature less than five
+  minutes old (`401` otherwise). They answer within Slack's three seconds
+  and do the work afterwards.
+
+Known limits: tool permissions are per agent, not per tenant (Phase 5); the
+API key is shared, so API approvals do not identify a person (Phase 5);
+approving does not resume the run that asked (the approval holds the
+outcome); Slack threads are not mapped to conversations; no
+vendor-specific connectors, database tools, marketplace or third-party agent
+integrations.
+
+Tests: `tests/tools/`, `tests/integrations/`, `tests/runtime/test_tool_agent.py`,
+`tests/llm/test_tool_calling.py`, `tests/test_tools_api.py` and
+`tests/test_services.py` use fake tools, mocked HTTP (connectors and the
+Slack Web API), a fake DNS resolver and scripted LLMs. No test calls Slack,
+a connector or a model.
 
 ## `GET /health`
 

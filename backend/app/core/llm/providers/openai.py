@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Sequence
 from typing import Any
 
@@ -13,7 +14,7 @@ import httpx
 from ..base import HTTPProvider
 from ..embeddings import EmbeddingProvider, EmbeddingResponse, check_vectors
 from ..errors import ConfigurationError, ProviderResponseError
-from ..types import ChatRequest, ChatResponse, Usage
+from ..types import ChatRequest, ChatResponse, Message, ToolCall, Usage
 
 DEFAULT_OPENAI_URL = "https://api.openai.com/v1"
 
@@ -41,26 +42,36 @@ class OpenAIProvider(HTTPProvider, EmbeddingProvider):
     async def chat(self, request: ChatRequest, model: str) -> ChatResponse:
         payload: dict[str, Any] = {
             "model": model,
-            "messages": [m.model_dump() for m in request.messages],
+            "messages": [_wire_message(m) for m in request.messages],
         }
         if request.temperature is not None:
             payload["temperature"] = request.temperature
         if request.max_tokens is not None:
             payload["max_completion_tokens"] = request.max_tokens
+        if request.tools:
+            payload["tools"] = [
+                {"type": "function", "function": tool.model_dump()} for tool in request.tools
+            ]
 
         data = await self._post_json("/chat/completions", payload)
 
         try:
             choice = data["choices"][0]
-            content = choice["message"]["content"]
+            message = choice["message"]
+            content = message["content"]
         except (KeyError, IndexError, TypeError) as exc:
             raise ProviderResponseError(self.name, "response has no choices[0].message") from exc
+        tool_calls = self._tool_calls(message)
+        # The content is null when the model only calls tools.
+        if content is None and tool_calls:
+            content = ""
         if not isinstance(content, str):
             raise ProviderResponseError(self.name, "choices[0].message.content is not text")
 
         usage = data.get("usage") or {}
         return ChatResponse(
             content=content,
+            tool_calls=tool_calls,
             provider=self.name,
             model=data.get("model") or model,
             usage=Usage(
@@ -69,6 +80,21 @@ class OpenAIProvider(HTTPProvider, EmbeddingProvider):
             ),
             finish_reason=choice.get("finish_reason"),
         )
+
+    def _tool_calls(self, message: dict[str, Any]) -> list[ToolCall]:
+        raw = message.get("tool_calls") or []
+        if not isinstance(raw, list):
+            raise ProviderResponseError(self.name, "message.tool_calls is not a list")
+        calls: list[ToolCall] = []
+        for item in raw:
+            try:
+                function = item["function"]
+                calls.append(
+                    ToolCall.from_wire(item.get("id"), function["name"], function.get("arguments"))
+                )
+            except (KeyError, TypeError, AttributeError, ValueError) as exc:
+                raise ProviderResponseError(self.name, "malformed tool call in response") from exc
+        return calls
 
     async def embed(self, texts: Sequence[str], model: str) -> EmbeddingResponse:
         data = await self._post_json("/embeddings", {"model": model, "input": list(texts)})
@@ -87,3 +113,23 @@ class OpenAIProvider(HTTPProvider, EmbeddingProvider):
             model=data.get("model") or model,
             usage=Usage(prompt_tokens=usage.get("prompt_tokens") or 0),
         )
+
+
+def _wire_message(message: Message) -> dict[str, Any]:
+    """A neutral message in Chat Completions format."""
+    wire: dict[str, Any] = {"role": message.role, "content": message.content}
+    if message.role == "assistant" and message.tool_calls:
+        wire["content"] = message.content or None
+        wire["tool_calls"] = [
+            {
+                "id": call.id,
+                "type": "function",
+                # Arguments the model got wrong are replayed as an empty object:
+                # the tool message that follows explains the problem.
+                "function": {"name": call.name, "arguments": json.dumps(call.arguments)},
+            }
+            for call in message.tool_calls
+        ]
+    if message.role == "tool":
+        wire["tool_call_id"] = message.tool_call_id
+    return wire
