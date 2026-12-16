@@ -1,0 +1,264 @@
+"""Google Gemini (generateContent) adapter (mocked HTTP, no network)."""
+
+import asyncio
+
+import httpx
+import pytest
+
+from app.core.llm import (
+    AuthenticationError,
+    ChatRequest,
+    ConfigurationError,
+    GoogleProvider,
+    InvalidRequestError,
+    Message,
+    ProviderResponseError,
+    ProviderUnavailableError,
+    RateLimitError,
+    ToolCall,
+    ToolDefinition,
+)
+from app.core.llm.providers.google import FOREIGN_CALL_SIGNATURE
+
+from .conftest import json_body, mock_client
+
+SCHEMA = {
+    "type": "object",
+    "properties": {"q": {"type": "string"}},
+    "required": ["q"],
+    "additionalProperties": False,
+}
+CALL_X = {"name": "crm__find", "args": {"q": "x"}}
+
+
+def answer(parts, finish="STOP", **extra):
+    return {
+        "candidates": [{"content": {"role": "model", "parts": parts}, "finishReason": finish}],
+        "usageMetadata": {
+            "promptTokenCount": 9,
+            "candidatesTokenCount": 4,
+            "thoughtsTokenCount": 2,
+        },
+        "modelVersion": "gemini-test-001",
+        **extra,
+    }
+
+
+def provider(handler) -> GoogleProvider:
+    return GoogleProvider("g-key", client=mock_client(handler))
+
+
+def ask(text="q") -> ChatRequest:
+    return ChatRequest(messages=[Message(role="user", content=text)])
+
+
+def test_requires_an_api_key():
+    with pytest.raises(ConfigurationError, match="GOOGLE_API_KEY"):
+        GoogleProvider("")
+
+
+def test_sends_contents_system_and_config():
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["url"] = str(request.url)
+        seen["headers"] = request.headers
+        seen["body"] = json_body(request)
+        return httpx.Response(200, json=answer([{"text": "po"}, {"text": "ng"}]))
+
+    request = ChatRequest(
+        messages=[
+            Message(role="system", content="Be brief."),
+            Message(role="user", content="ping"),
+            Message(role="assistant", content="pong?"),
+            Message(role="user", content="again"),
+        ],
+        temperature=0.2,
+        max_tokens=64,
+    )
+    response = asyncio.run(provider(handler).chat(request, "gemini-x"))
+
+    assert seen["url"] == (
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-x:generateContent"
+    )
+    assert seen["headers"]["x-goog-api-key"] == "g-key"
+    body = seen["body"]
+    assert body["systemInstruction"] == {"parts": [{"text": "Be brief."}]}
+    assert body["contents"] == [
+        {"role": "user", "parts": [{"text": "ping"}]},
+        {"role": "model", "parts": [{"text": "pong?"}]},
+        {"role": "user", "parts": [{"text": "again"}]},
+    ]
+    assert body["generationConfig"] == {"temperature": 0.2, "maxOutputTokens": 64}
+    assert response.content == "pong"
+    assert response.provider == "google"
+    assert response.model == "gemini-test-001"
+    assert response.usage.prompt_tokens == 9
+    assert response.usage.completion_tokens == 6  # answer + thinking tokens
+    assert response.finish_reason == "STOP"
+
+
+def test_model_names_are_path_encoded_and_models_prefix_is_accepted():
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.raw_path.decode())
+        return httpx.Response(200, json=answer([{"text": "ok"}]))
+
+    asyncio.run(provider(handler).chat(ask(), "models/gemini-x"))
+    asyncio.run(provider(handler).chat(ask(), "a/../b"))
+    assert seen[0] == "/v1beta/models/gemini-x:generateContent"
+    assert "/../" not in seen[1]
+
+
+def test_tools_function_calls_and_signatures():
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["body"] = json_body(request)
+        return httpx.Response(
+            200,
+            json=answer(
+                [
+                    {"text": "thinking out loud", "thought": True},
+                    {"functionCall": CALL_X, "thoughtSignature": "sig-A"},
+                    {"functionCall": {"name": "crm__find", "args": {"q": "y"}}},
+                ]
+            ),
+        )
+
+    request = ChatRequest(
+        messages=[Message(role="user", content="find")],
+        tools=[ToolDefinition(name="crm__find", description="Find contacts", parameters=SCHEMA)],
+    )
+    response = asyncio.run(provider(handler).chat(request, "m"))
+
+    assert seen["body"]["tools"] == [
+        {
+            "functionDeclarations": [
+                {
+                    "name": "crm__find",
+                    "description": "Find contacts",
+                    "parametersJsonSchema": SCHEMA,
+                }
+            ]
+        }
+    ]
+    assert response.content == ""  # thoughts are not part of the answer
+    assert [c.arguments for c in response.tool_calls] == [{"q": "x"}, {"q": "y"}]
+    assert [c.signature for c in response.tool_calls] == ["sig-A", None]
+    assert all(c.id.startswith("call_") for c in response.tool_calls)
+
+
+def test_signatures_and_results_are_sent_back():
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["body"] = json_body(request)
+        return httpx.Response(200, json=answer([{"text": "found"}]))
+
+    calls = [
+        ToolCall(id="c1", name="crm__find", arguments={"q": "x"}, signature="sig-A"),
+        ToolCall(id="c2", name="crm__find", arguments={"q": "y"}),
+    ]
+    request = ChatRequest(
+        messages=[
+            Message(role="user", content="find"),
+            Message(role="assistant", content="", tool_calls=calls),
+            Message(role="tool", content="x: 1", tool_call_id="c1", name="crm__find"),
+            Message(role="tool", content="y: 2", tool_call_id="c2", name="crm__find"),
+        ]
+    )
+    asyncio.run(provider(handler).chat(request, "m"))
+
+    contents = seen["body"]["contents"]
+    assert contents[1] == {
+        "role": "model",
+        "parts": [
+            {"functionCall": CALL_X, "thoughtSignature": "sig-A"},
+            {"functionCall": {"name": "crm__find", "args": {"q": "y"}}},
+        ],
+    }
+    assert contents[2] == {
+        "role": "user",
+        "parts": [
+            {"functionResponse": {"name": "crm__find", "response": {"result": "x: 1"}}},
+            {"functionResponse": {"name": "crm__find", "response": {"result": "y: 2"}}},
+        ],
+    }
+    assert len(contents) == 3
+
+
+def test_calls_made_by_another_model_get_the_documented_placeholder():
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["body"] = json_body(request)
+        return httpx.Response(200, json=answer([{"text": "ok"}]))
+
+    calls = [
+        ToolCall(id="call_1", name="a", arguments={}),
+        ToolCall(id="call_2", name="b", arguments={}),
+    ]
+    request = ChatRequest(
+        messages=[
+            Message(role="user", content="go"),
+            Message(role="assistant", content="", tool_calls=calls),
+            Message(role="tool", content="1", tool_call_id="call_1", name="a"),
+            Message(role="tool", content="2", tool_call_id="call_2", name="b"),
+        ]
+    )
+    asyncio.run(provider(handler).chat(request, "m"))
+    parts = seen["body"]["contents"][1]["parts"]
+    assert parts[0]["thoughtSignature"] == FOREIGN_CALL_SIGNATURE
+    assert "thoughtSignature" not in parts[1]
+
+
+@pytest.mark.parametrize(
+    ("status", "error"),
+    [
+        (400, InvalidRequestError),
+        (403, AuthenticationError),
+        (429, RateLimitError),
+        (503, ProviderUnavailableError),
+    ],
+)
+def test_http_errors_map_to_provider_errors(status, error):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(status, json={"error": {"message": "nope"}})
+
+    with pytest.raises(error):
+        asyncio.run(provider(handler).chat(ask(), "m"))
+
+
+def test_a_blocked_prompt_is_a_response_error_with_the_reason():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"promptFeedback": {"blockReason": "SAFETY"}})
+
+    with pytest.raises(ProviderResponseError, match="SAFETY"):
+        asyncio.run(provider(handler).chat(ask(), "m"))
+
+
+def test_an_empty_answer_stopped_for_another_reason_is_a_response_error():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=answer([], finish="SAFETY"))
+
+    with pytest.raises(ProviderResponseError, match="SAFETY"):
+        asyncio.run(provider(handler).chat(ask(), "m"))
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"candidates": ["x"]},
+        {"candidates": [{"content": {"parts": "x"}}]},
+        {"candidates": [{"content": {"parts": ["x"]}}]},
+        {"candidates": [{"content": {"parts": [{"functionCall": {"args": {}}}]}}]},
+    ],
+)
+def test_malformed_answers_are_response_errors(payload):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=payload)
+
+    with pytest.raises(ProviderResponseError):
+        asyncio.run(provider(handler).chat(ask(), "m"))

@@ -1,0 +1,181 @@
+"""Adapter for the Google Gemini API (``generateContent``; Phase 6, "Expand provider routing").
+
+Translation from the provider-neutral types:
+
+- ``system`` messages become ``systemInstruction`` (joined in order).
+- ``assistant`` messages are ``model`` turns; a tool call is a
+  ``functionCall`` part, and each ``tool`` message a ``functionResponse``
+  part in a ``user`` turn (consecutive results share one turn).
+- Tool schemas are sent as ``parametersJsonSchema`` (full JSON Schema).
+- Gemini returns a *thought signature* with function calls that must be
+  sent back with them; it is kept on :attr:`ToolCall.signature`. Calls made
+  by another model (after a fallback) have none, and are sent with the
+  placeholder Google documents for calls the API did not generate.
+
+Embeddings are not implemented for this provider.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+from urllib.parse import quote
+
+import httpx
+
+from ..base import HTTPProvider
+from ..errors import ConfigurationError, InvalidRequestError, ProviderResponseError
+from ..types import ChatRequest, ChatResponse, Message, ToolCall, Usage
+
+DEFAULT_GOOGLE_URL = "https://generativelanguage.googleapis.com/v1beta"
+#: Documented by Google for function calls the API did not generate itself.
+FOREIGN_CALL_SIGNATURE = "skip_thought_signature_validator"
+
+
+class GoogleProvider(HTTPProvider):
+    name = "google"
+
+    def __init__(
+        self,
+        api_key: str,
+        base_url: str = DEFAULT_GOOGLE_URL,
+        *,
+        timeout: float = 60.0,
+        client: httpx.AsyncClient | None = None,
+    ):
+        if not api_key:
+            raise ConfigurationError("GoogleProvider requires an API key (GOOGLE_API_KEY)")
+        super().__init__(
+            base_url, headers={"x-goog-api-key": api_key}, timeout=timeout, client=client
+        )
+
+    async def chat(self, request: ChatRequest, model: str) -> ChatResponse:
+        system, contents = _wire_contents(request.messages)
+        if not contents:
+            raise InvalidRequestError(self.name, "the request has no user or assistant message")
+        payload: dict[str, Any] = {"contents": contents}
+        if system:
+            payload["systemInstruction"] = {"parts": [{"text": system}]}
+        config: dict[str, Any] = {}
+        if request.temperature is not None:
+            config["temperature"] = request.temperature
+        if request.max_tokens is not None:
+            config["maxOutputTokens"] = request.max_tokens
+        if config:
+            payload["generationConfig"] = config
+        if request.tools:
+            payload["tools"] = [
+                {
+                    "functionDeclarations": [
+                        {
+                            "name": tool.name,
+                            "description": tool.description,
+                            "parametersJsonSchema": tool.parameters,
+                        }
+                        for tool in request.tools
+                    ]
+                }
+            ]
+
+        name = model.removeprefix("models/")
+        data = await self._post_json(f"/models/{quote(name, safe='-._')}:generateContent", payload)
+
+        candidates = data.get("candidates")
+        if not isinstance(candidates, list) or not candidates:
+            feedback = data.get("promptFeedback") or {}
+            reason = feedback.get("blockReason") if isinstance(feedback, dict) else None
+            detail = f" (prompt blocked: {reason})" if reason else ""
+            raise ProviderResponseError(self.name, f"response has no candidates{detail}")
+        candidate = candidates[0]
+        if not isinstance(candidate, dict):
+            raise ProviderResponseError(self.name, "candidate is not an object")
+        content = candidate.get("content") or {}
+        parts = content.get("parts") if isinstance(content, dict) else None
+        if parts is None:
+            parts = []
+        if not isinstance(parts, list):
+            raise ProviderResponseError(self.name, "candidate content has no parts list")
+        texts: list[str] = []
+        calls: list[ToolCall] = []
+        for part in parts:
+            if not isinstance(part, dict):
+                raise ProviderResponseError(self.name, "content part is not an object")
+            if part.get("thought") is True:
+                continue  # a thought summary, not part of the answer
+            if "functionCall" in part:
+                call = part["functionCall"]
+                try:
+                    calls.append(
+                        ToolCall.from_wire(
+                            call.get("id"),
+                            call["name"],
+                            call.get("args"),
+                            signature=part.get("thoughtSignature"),
+                        )
+                    )
+                except (KeyError, TypeError, AttributeError, ValueError) as exc:
+                    raise ProviderResponseError(self.name, "malformed functionCall part") from exc
+            elif isinstance(part.get("text"), str):
+                texts.append(part["text"])
+        if not texts and not calls and candidate.get("finishReason") not in (None, "STOP"):
+            raise ProviderResponseError(
+                self.name, f"no answer (finish reason {candidate.get('finishReason')})"
+            )
+
+        usage = data.get("usageMetadata") or {}
+        return ChatResponse(
+            content="".join(texts),
+            tool_calls=calls,
+            provider=self.name,
+            model=data.get("modelVersion") or name,
+            usage=Usage(
+                prompt_tokens=usage.get("promptTokenCount") or 0,
+                # Thinking tokens are billed as output tokens.
+                completion_tokens=(usage.get("candidatesTokenCount") or 0)
+                + (usage.get("thoughtsTokenCount") or 0),
+            ),
+            finish_reason=candidate.get("finishReason"),
+        )
+
+
+def _wire_contents(messages: list[Message]) -> tuple[str, list[dict[str, Any]]]:
+    """Neutral messages as Gemini ``systemInstruction`` text and ``contents``."""
+    system: list[str] = []
+    contents: list[dict[str, Any]] = []
+    for message in messages:
+        if message.role == "system":
+            system.append(message.content)
+            continue
+        if message.role == "tool":
+            part = {
+                "functionResponse": {
+                    "name": message.name or "",
+                    "response": {"result": message.content},
+                }
+            }
+            last = contents[-1] if contents else None
+            if last is not None and last["role"] == "user" and _only_responses(last):
+                last["parts"].append(part)
+            else:
+                contents.append({"role": "user", "parts": [part]})
+            continue
+        role = "model" if message.role == "assistant" else "user"
+        parts: list[dict[str, Any]] = []
+        if message.content:
+            parts.append({"text": message.content})
+        for index, call in enumerate(message.tool_calls if role == "model" else ()):
+            part: dict[str, Any] = {"functionCall": {"name": call.name, "args": call.arguments}}
+            if call.signature:
+                part["thoughtSignature"] = call.signature
+            elif index == 0 and not any(c.signature for c in message.tool_calls):
+                # Calls made by another model: the first call of a turn carries
+                # the signature, so it gets the documented placeholder.
+                part["thoughtSignature"] = FOREIGN_CALL_SIGNATURE
+            parts.append(part)
+        if not parts:
+            parts.append({"text": ""})
+        contents.append({"role": role, "parts": parts})
+    return "\n\n".join(system), contents
+
+
+def _only_responses(content: dict[str, Any]) -> bool:
+    return all("functionResponse" in part for part in content["parts"])

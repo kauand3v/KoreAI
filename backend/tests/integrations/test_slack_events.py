@@ -135,3 +135,12 @@ def test_slack_errors_when_replying_do_not_break_the_run():
     _, orch = handle([mention()], orch=orchestrator(agent), slack=slack)
     (run,) = orch.store.list()
     assert run.status == "completed"
+
+
+def test_a_server_shutting_down_says_it_is_busy():
+    # Phase 6: once the orchestrator drains for shutdown, mentions start no run.
+    orch = orchestrator()
+    orch.accepting = False
+    slack, _ = handle([mention()], orch=orch)
+    assert slack.sent("chat.postMessage")[0]["text"] == BUSY_TEXT
+    assert orch.store.list() == []

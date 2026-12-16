@@ -7,6 +7,11 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1
 
+# On SIGTERM, uvicorn waits at most this long (seconds) for open HTTP requests,
+# then runs the app shutdown, which drains runs for SHUTDOWN_GRACE_SECONDS.
+# Without a limit, one stuck connection would keep the drain from starting.
+ENV UVICORN_TIMEOUT_GRACEFUL_SHUTDOWN=10
+
 WORKDIR /app
 
 # Install the package and its runtime dependencies first for better layer caching.

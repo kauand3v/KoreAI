@@ -114,6 +114,7 @@ from app.agents import (
     build_specialists,
 )
 from app.agents.guardian import describe as describe_findings
+from app.core.lifecycle import ShuttingDownError
 from app.core.llm import Usage, is_transient
 from app.core.tenancy import validate_tenant_id
 from app.knowledge.citations import Citation, CitationRegistry
@@ -133,6 +134,10 @@ logger = logging.getLogger(__name__)
 
 #: Called with the finished run by :meth:`Orchestrator.submit`.
 RunCallback = Callable[[Run], Awaitable[None]]
+
+#: Model routes of the Planner and the Reviewer (agents use their own name).
+PLANNER_ROUTE = "planner"
+REVIEWER_ROUTE = "reviewer"
 
 
 class ConversationMemory(Protocol):
@@ -183,6 +188,8 @@ class Orchestrator:
         self._background: dict[asyncio.Task[Run], Run] = {}
         #: Who asked to cancel each run being cancelled, by run id.
         self._cancel_requests: dict[str, str] = {}
+        #: False once :meth:`drain` started: no new run is accepted.
+        self.accepting = True
         self.settings = settings or OrchestrationSettings()
         self.reviewer = reviewer if self.settings.review_results else None
         self.store: RunStore = store or InMemoryRunStore()
@@ -297,14 +304,20 @@ class Orchestrator:
         ``on_finish`` is awaited with the run once it completes or fails (not
         when it is cancelled at shutdown, nor for a run the Guardian blocked
         before it started, which is returned already failed); its errors are
-        logged.
+        logged. Raises :class:`~app.core.lifecycle.ShuttingDownError` once
+        :meth:`drain` has started.
         """
+        self._check_accepting()
         run = self.create_run(
             objective, tenant_id=tenant_id, conversation_id=conversation_id, actor=actor
         )
         if not run.finished:
             self._start_background(run, agent, on_finish)
         return run
+
+    def _check_accepting(self) -> None:
+        if not self.accepting:
+            raise ShuttingDownError("runs")
 
     def resume(
         self,
@@ -323,8 +336,10 @@ class Orchestrator:
         failed and is not started) and returned at once. Raises
         ``ValueError`` when ``source`` cannot be resumed, and the errors of
         :meth:`create_run` (e.g. ``LookupError`` when its conversation was
-        deleted).
+        deleted), and :class:`~app.core.lifecycle.ShuttingDownError` once
+        :meth:`drain` has started.
         """
+        self._check_accepting()
         source.check_resumable()
         run = self.create_run(
             source.objective,
@@ -440,6 +455,10 @@ class Orchestrator:
         if run is not None:
             self._cancel_requests.pop(run.id, None)
 
+    def model_routes(self) -> list[str]:
+        """The routes ``MODEL_ROUTES`` may name: every agent, the Planner and the Reviewer."""
+        return sorted({*self.agents.names(), PLANNER_ROUTE, REVIEWER_ROUTE})
+
     def agents_for(self, tenant_id: str | None) -> list[str]:
         """The agents runs of ``tenant_id`` may use."""
         return allowed_agents(self.tenant_permissions, tenant_id, self.agents.names())
@@ -553,6 +572,23 @@ class Orchestrator:
             # The run already holds its result; losing the record is logged,
             # not turned into a failure.
             logger.exception("run could not be stored run_id=%s", run.id)
+
+    async def drain(self, grace_seconds: float) -> int:
+        """Stop accepting runs and wait up to ``grace_seconds`` for the
+        background runs in progress to finish. Returns how many are still
+        running (:meth:`aclose` cancels them)."""
+        self.accepting = False
+        tasks = set(self._background)
+        if tasks:
+            logger.info(
+                "waiting for runs in progress count=%d grace_s=%.0f", len(tasks), grace_seconds
+            )
+            if grace_seconds > 0:
+                await asyncio.wait(tasks, timeout=grace_seconds)
+        left = sum(1 for task in tasks if not task.done())
+        if left:
+            logger.warning("runs still in progress at shutdown will be cancelled count=%d", left)
+        return left
 
     async def aclose(self) -> None:
         """Cancel background runs and release agents' resources."""
@@ -937,19 +973,30 @@ def build_orchestrator(
     the tool executor uses). ``audit`` and ``metrics`` record runs (Phase 5);
     ``tenant_permissions`` limits the agents each tenant's runs may use;
     ``usage_meter`` records the tokens and cost of every run.
+
+    Model routes (Phase 6): when ``client`` can route (a
+    :class:`~app.core.llm.ModelRouter`, which has ``for_route``), each agent,
+    the Planner and the Reviewer get a client bound to their own route (the
+    agent's name, ``planner``, ``reviewer``), so ``MODEL_ROUTES`` can give
+    them different models.
     """
-    specialists = build_specialists(client, retriever=retriever, tools=tools)
+    for_route = getattr(client, "for_route", None)
+
+    def routed(route: str) -> ChatClient:
+        return for_route(route) if callable(for_route) else client
+
+    specialists = build_specialists(client, retriever=retriever, tools=tools, client_for=routed)
     if tools is not None:
         tools.check_agents([agent.name for agent in specialists])
     agents = AgentRegistry(specialists)
     if fetcher is None and browser_settings is not None and browser_settings.enabled:
         fetcher = SafeFetcher(browser_settings)
     if fetcher is not None:
-        agents.register(BrowserAgent(client, fetcher))
+        agents.register(BrowserAgent(routed("browser"), fetcher))
     return Orchestrator(
         agents,
-        Planner(client),
-        reviewer=ReviewerAgent(client),
+        Planner(routed(PLANNER_ROUTE)),
+        reviewer=ReviewerAgent(routed(REVIEWER_ROUTE)),
         guardian=guardian or GuardianAgent(guardian_policy),
         settings=settings,
         store=store,

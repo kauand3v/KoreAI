@@ -84,6 +84,12 @@ class Settings(BaseSettings):
     # and approvals.
     sqlite_path: str = "data/koreai.db"
 
+    # Phase 6. When the server stops, runs and document ingestions in progress
+    # get SHUTDOWN_GRACE_SECONDS to finish before they are cancelled (0: cancel
+    # at once). Keep it below the platform's stop timeout (Kubernetes
+    # terminationGracePeriodSeconds, Compose stop_grace_period).
+    shutdown_grace_seconds: float = Field(default=20.0, ge=0, le=3600)
+
     # Phase 4. TOOLS_ENABLED: agents may call the tools granted to them in the
     # tools file (app.tools.config), approval requests are kept in SQLite and
     # decided through /api/v1/approvals or Slack. Builds on the runs API.

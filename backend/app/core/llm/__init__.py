@@ -12,7 +12,10 @@ Typical use::
 
 from __future__ import annotations
 
+from app.core.cache import Cache
+
 from .base import LLMProvider
+from .circuit import CircuitBreakers, CircuitState
 from .config import LLMSettings
 from .embeddings import (
     Embedder,
@@ -33,9 +36,11 @@ from .errors import (
     RateLimitError,
     is_transient,
 )
+from .providers.anthropic import AnthropicProvider
+from .providers.google import GoogleProvider
 from .providers.ollama import OllamaProvider
 from .providers.openai import OpenAIProvider
-from .router import ModelRouter, ProviderRegistry
+from .router import CircuitOpenError, ModelRouter, ProviderRegistry, RoutedClient, circuit_logger
 from .types import (
     ChatRequest,
     ChatResponse,
@@ -50,8 +55,8 @@ from .types import (
 def build_registry(settings: LLMSettings) -> ProviderRegistry:
     """Register every provider the settings make usable.
 
-    Ollama needs no credentials, so it is always registered; OpenAI only when
-    an API key is set.
+    Ollama needs no credentials, so it is always registered; OpenAI,
+    Anthropic and Google only when their API key is set.
     """
     registry = ProviderRegistry()
     registry.register(OllamaProvider(settings.ollama_base_url, timeout=settings.timeout_seconds))
@@ -63,23 +68,63 @@ def build_registry(settings: LLMSettings) -> ProviderRegistry:
                 timeout=settings.timeout_seconds,
             )
         )
+    if settings.anthropic_api_key is not None:
+        registry.register(
+            AnthropicProvider(
+                settings.anthropic_api_key.get_secret_value(),
+                settings.anthropic_base_url,
+                timeout=settings.timeout_seconds,
+                default_max_tokens=settings.anthropic_max_tokens,
+            )
+        )
+    if settings.google_api_key is not None:
+        registry.register(
+            GoogleProvider(
+                settings.google_api_key.get_secret_value(),
+                settings.google_base_url,
+                timeout=settings.timeout_seconds,
+            )
+        )
     return registry
 
 
-def build_router(settings: LLMSettings) -> ModelRouter:
-    return ModelRouter(build_registry(settings), settings.default_model, settings.fallback_models)
+def build_router(settings: LLMSettings, *, cache: Cache | None = None) -> ModelRouter:
+    """The router for ``settings``: routes, fallback chain and circuit breakers
+    (unless ``LLM_CIRCUIT_FAILURES=0``); ``cache`` caches final answers."""
+    breakers = (
+        CircuitBreakers(
+            settings.circuit_failures,
+            settings.circuit_cooldown_seconds,
+            on_change=circuit_logger,
+        )
+        if settings.circuit_failures > 0
+        else None
+    )
+    return ModelRouter(
+        build_registry(settings),
+        settings.default_model,
+        settings.fallback_models,
+        routes=settings.routes,
+        breakers=breakers,
+        cache=cache,
+    )
 
 
 __all__ = [
     "AllModelsFailedError",
+    "AnthropicProvider",
     "AuthenticationError",
     "ChatRequest",
     "ChatResponse",
+    "CircuitBreakers",
+    "CircuitOpenError",
+    "CircuitState",
     "ConfigurationError",
     "Embedder",
     "EmbeddingProvider",
     "EmbeddingResponse",
     "EmbeddingResult",
+    "GoogleProvider",
     "InvalidRequestError",
     "LLMError",
     "LLMProvider",
@@ -94,11 +139,13 @@ __all__ = [
     "ProviderResponseError",
     "ProviderUnavailableError",
     "RateLimitError",
+    "RoutedClient",
     "ToolCall",
     "ToolDefinition",
     "Usage",
     "build_embedder",
     "build_registry",
     "build_router",
+    "circuit_logger",
     "is_transient",
 ]

@@ -244,3 +244,14 @@ def test_point_ids_are_stable_and_include_the_tenant():
     assert chunk_point_id("acme", "d1", 0) == chunk_point_id("acme", "d1", 0)
     assert chunk_point_id("acme", "d1", 0) != chunk_point_id("globex", "d1", 0)
     assert chunk_point_id("acme", "d1", 0) != chunk_point_id("acme", "d1", 1)
+
+
+def test_ping_asks_qdrant_if_it_is_ready():
+    # Phase 6: the readiness check of the vector store.
+    fake = FakeQdrant({("GET", "/readyz"): httpx.Response(200, text="all shards are ready")})
+    asyncio.run(fake.store(api_key="secret").ping())
+    assert fake.requests[0][:2] == ("GET", "/readyz")
+
+    down = FakeQdrant({("GET", "/readyz"): httpx.Response(503, text="not ready")})
+    with pytest.raises(VectorStoreError, match="503"):
+        asyncio.run(down.store().ping())

@@ -84,6 +84,10 @@ class QdrantVectorStore:
             )
         return response.status_code, body
 
+    async def ping(self) -> None:
+        """Raise :class:`VectorStoreError` unless Qdrant reports it is ready."""
+        await self._call("GET", "/readyz")
+
     def _path(self, suffix: str = "") -> str:
         return f"/collections/{self.collection}{suffix}"
 

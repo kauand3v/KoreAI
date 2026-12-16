@@ -52,6 +52,7 @@ from app.api.deps import (
     require,
 )
 from app.core.config import Settings, get_settings
+from app.core.lifecycle import ShuttingDownError
 from app.observability.metrics import Metrics
 from app.observability.tracing import Span
 from app.orchestration import Orchestrator, Run, RunStatus
@@ -128,6 +129,8 @@ async def start_run(
             conversation_id=body.conversation_id,
             actor=principal.id,
         )
+    except ShuttingDownError as exc:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(exc)) from exc
     except LookupError as exc:
         raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
     except ValueError as exc:
@@ -254,6 +257,8 @@ async def resume_run(
     _check_capacity(orchestrator, settings, metrics, tenant_id)
     try:
         return orchestrator.resume(source, actor=principal.id)
+    except ShuttingDownError as exc:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(exc)) from exc
     except (LookupError, ValueError) as exc:
         # e.g. the run's conversation was deleted since it ran.
         raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc

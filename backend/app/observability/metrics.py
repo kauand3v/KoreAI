@@ -8,6 +8,10 @@ What is measured (all names start with ``koreai_``):
   duration, and tasks retried after a transient failure.
 - Models: LLM calls by provider, model and outcome (``ok``, ``error``),
   their latency, and prompt and completion tokens, and their cost (``LLM_PRICES``).
+  Phase 6: calls skipped because a model's circuit breaker was open, the
+  state of each breaker (0 closed, 1 half open, 2 open) and cache operations
+  by cache (``llm``, ``embedding``) and result (``hit``, ``miss``, ``store``,
+  ``error``).
 - Tools: calls by tool and status, and their duration.
 - Security: failed authentications by reason, Guardian blocks by target,
   and runs stopped by an execution limit.
@@ -85,6 +89,24 @@ class Metrics:
             ["provider", "model"],
             registry=r,
         )
+        self.llm_skips = Counter(
+            "koreai_llm_skipped",
+            "Model calls skipped because the model's circuit breaker was open.",
+            ["provider", "model"],
+            registry=r,
+        )
+        self.llm_circuits = Gauge(
+            "koreai_llm_circuit_state",
+            "Circuit breaker of each model: 0 closed, 1 half open, 2 open.",
+            ["provider", "model"],
+            registry=r,
+        )
+        self.cache_operations = Counter(
+            "koreai_cache_operations",
+            "Cache lookups and writes by cache and result.",
+            ["cache", "result"],
+            registry=r,
+        )
         self.task_retries = Counter(
             "koreai_task_retries",
             "Agent tasks tried again after a transient failure.",
@@ -145,6 +167,16 @@ class Metrics:
 
     def llm_cost(self, provider: str, model: str, amount: float) -> None:
         self.llm_costs.labels(provider, model).inc(amount)
+
+    def llm_skipped(self, provider: str, model: str) -> None:
+        self.llm_skips.labels(provider, model).inc()
+
+    def llm_circuit(self, provider: str, model: str, state: str) -> None:
+        value = {"closed": 0, "half_open": 1, "open": 2}[state]
+        self.llm_circuits.labels(provider, model).set(value)
+
+    def cache_operation(self, cache: str, result: str, count: int = 1) -> None:
+        self.cache_operations.labels(cache, result).inc(count)
 
     def task_retried(self, agent: str) -> None:
         self.task_retries.labels(agent).inc()
