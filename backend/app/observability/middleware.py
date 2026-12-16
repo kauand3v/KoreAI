@@ -17,6 +17,15 @@ logger = logging.getLogger("koreai.http")
 PROCESS_TIME_HEADER = "X-Process-Time-Ms"
 
 
+def sanitize_for_log(value: str) -> str:
+    """Escape non-printable characters (newlines, ANSI escapes) so a client
+    cannot forge or hide log lines through the request path."""
+    return "".join(
+        char if char.isprintable() else char.encode("unicode_escape").decode("ascii")
+        for char in value
+    )
+
+
 class RequestTimingMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
         start = time.perf_counter()
@@ -26,7 +35,7 @@ class RequestTimingMiddleware(BaseHTTPMiddleware):
         logger.info(
             "%s %s -> %d (%.2f ms)",
             request.method,
-            request.url.path,
+            sanitize_for_log(request.url.path),
             response.status_code,
             elapsed_ms,
         )

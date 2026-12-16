@@ -30,3 +30,14 @@ def test_openapi_schema_lists_health(client):
     schema = client.get("/openapi.json").json()
 
     assert "/health" in schema["paths"]
+
+
+def test_request_log_escapes_control_characters(client, caplog):
+    caplog.set_level("INFO", logger="koreai.http")
+
+    client.get("/a%1B[31mred%0D%0Afake")
+
+    [message] = [r.getMessage() for r in caplog.records if r.name == "koreai.http"]
+    assert "\x1b" not in message
+    assert "\n" not in message and "\r" not in message
+    assert "\\x1b" in message
