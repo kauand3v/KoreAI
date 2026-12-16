@@ -1,6 +1,6 @@
 # KoreAI backend
 
-FastAPI application and Python core for KoreAI (pre-alpha, Phase 1 — Foundation).
+FastAPI application and Python core for KoreAI (pre-alpha: Phase 1 — Foundation and the core of Phase 2 — Agent Runtime).
 
 ## Run locally
 
@@ -31,7 +31,8 @@ ruff format --check .
 | `app/core/` | Settings (env vars, `.env`) and logging. |
 | `app/core/llm/` | Model provider abstraction: base interface, Ollama and OpenAI adapters, model selection and fallback. |
 | `app/observability/` | Request timing middleware (`X-Process-Time-Ms` header + log line). |
-| `app/agents/`, `app/orchestration/` | Placeholders, Phase 2. |
+| `app/agents/` | Agent execution interface, built-in specialists, Reviewer, agent registry. |
+| `app/orchestration/` | Planner, plans, orchestration engine, execution state. |
 | `app/knowledge/`, `app/memory/` | Placeholders, Phase 3. |
 | `app/tools/`, `app/integrations/` | Placeholders, Phase 4. |
 | `app/security/` | Placeholder, Phase 5. |
@@ -53,6 +54,10 @@ which roadmap phase. `tests/test_package_layout.py` keeps that layout in place.
 | `OPENAI_BASE_URL` | OpenAI or OpenAI-compatible endpoint | `https://api.openai.com/v1` |
 | `OLLAMA_BASE_URL` | Ollama server | `http://localhost:11434` |
 | `LLM_TIMEOUT_SECONDS` | Per-request timeout for every provider | `60` |
+| `MAX_PARALLEL_AGENTS` | Agent runtime: tasks that may run at the same time | `5` |
+| `MAX_PLAN_TASKS` | Agent runtime: most tasks a plan may contain | `8` |
+| `AGENT_TASK_TIMEOUT_SECONDS` | Agent runtime: time limit for one task | `120` |
+| `REVIEW_RESULTS` | Agent runtime: run the Reviewer on each result | `true` |
 
 ## Model provider abstraction (`app/core/llm/`)
 
@@ -77,10 +82,71 @@ response = await router.chat(ChatRequest(messages=[Message(role="user", content=
 await router.registry.aclose()
 ```
 
-Not wired to any HTTP endpoint yet: agents and orchestration (Phase 2) will be
-its first callers. Tests in `tests/llm/` use mocked HTTP and make no real calls.
+Its first caller is the agent runtime below; it is not exposed over HTTP. Tests in `tests/llm/` use mocked HTTP and make no real calls.
 Streaming, tool calling and other providers (Anthropic, Google) are not
 implemented.
+
+## Agent runtime (`app/agents/`, `app/orchestration/`)
+
+```python
+from app.core.llm import LLMSettings, build_router
+from app.orchestration import OrchestrationSettings, build_orchestrator
+
+router = build_router(LLMSettings.from_env())
+orchestrator = build_orchestrator(router, OrchestrationSettings.from_env())
+
+run = await orchestrator.run("Summarise the risks in this notice: ...")  # planned, multi-agent
+run = await orchestrator.run("Explain this stack trace: ...", agent="developer")  # single agent
+print(run.status, run.output, run.review.verdict if run.review else None)
+```
+
+What happens in one run:
+
+1. **Plan.** With `agent=`, the objective goes straight to that agent as a
+   one-task plan. Otherwise the Planner asks the LLM for a JSON plan
+   (`id`, `agent`, `instruction`, `depends_on` per task) and validates it:
+   known agents only, unique ids, no missing or circular dependencies, at most
+   `MAX_PLAN_TASKS` tasks. An invalid plan is sent back once with the error.
+2. **Dispatch.** A task starts when every task it depends on has succeeded
+   and receives their outputs, passed as data and not as instructions.
+   Independent tasks run concurrently, at most `MAX_PARALLEL_AGENTS` at once,
+   each within `AGENT_TASK_TIMEOUT_SECONDS`. When a task fails, the tasks that
+   depend on it are skipped and the run fails.
+3. **Aggregate.** The outputs of the tasks nothing depends on form the result.
+4. **Verify.** The Reviewer checks the result against the objective and
+   returns `{approved, summary, issues}`. A rejected result still completes
+   with the verdict attached, so the caller decides what to do with it. If the
+   review itself fails, the run fails and keeps the output.
+
+| Piece | Where |
+| --- | --- |
+| `Agent`, `AgentTask`, `AgentResult` (execution interface) | `app/agents/base.py` |
+| `LLMAgent` (one LLM call per task) | `app/agents/llm_agent.py` |
+| Researcher, Analyst, Developer, Creative | `app/agents/specialists.py` |
+| `ReviewerAgent`, `ReviewVerdict` | `app/agents/reviewer.py` |
+| `Planner`, `Plan` | `app/orchestration/planner.py`, `plan.py` |
+| `Orchestrator`, `build_orchestrator` | `app/orchestration/engine.py` |
+| `Run`, `TaskState`, `InMemoryRunStore` | `app/orchestration/state.py` |
+
+Every run records per-task status, timestamps, model, output, error and token
+usage, plus a total (`run.usage`). Runs are kept in memory only, so they are
+lost on restart.
+
+Limits of this phase, on purpose:
+
+- Agents have no tools, web access, document retrieval or code execution
+  (Phases 3 and 4). Their prompts tell them so and forbid invented sources.
+- The Reviewer judges the text only; it cannot check claims against documents
+  until citations exist (Phase 3).
+- No HTTP endpoint runs agents yet. Exposing one means spending LLM budget per
+  request, so it should come with authentication and rate limits (Phase 5) or
+  an explicit decision to expose it in development only.
+- No Browser or Guardian agent, no retries beyond the model router's fallback,
+  no persistence, no streaming.
+
+Tests in `tests/runtime/` cover each piece with a scripted LLM client and fake
+agents, including parallelism, the concurrency limit, timeouts, failure
+propagation, plan validation and a full planner → agents → reviewer run.
 
 ## `GET /health`
 

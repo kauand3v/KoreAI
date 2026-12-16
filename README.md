@@ -247,6 +247,16 @@ flowchart TB
 - Smoke tests with `pytest` for the health endpoint, settings and package layout.
 - Model provider abstraction (`app/core/llm/`): `LLMProvider` interface, Ollama and OpenAI (Chat Completions) adapters, model selection by `<provider>/<model>`, ordered fallback on outages, timeouts, rate limits and auth errors, and per-call logging of model, latency and token counts. It is not exposed through an HTTP endpoint yet.
 
+### Agent runtime (`backend/app/agents/`, `backend/app/orchestration/`)
+
+- Agent execution interface: `Agent.run(AgentTask) -> AgentResult`, and `LLMAgent`, which completes a task with one LLM call through the model router.
+- Built-in Researcher, Analyst, Developer and Creative agents. They have no tools, retrieval or code execution yet and their prompts say so.
+- Task planning: the Planner asks the LLM for a JSON plan (tasks, agents, dependencies), validates it (known agents, unique ids, no missing or circular dependencies, task limit) and asks once more if it is invalid.
+- Orchestration engine: single-agent execution (one named agent, no planning) and multi-agent execution of a plan, where independent tasks run concurrently up to `MAX_PARALLEL_AGENTS`, each task gets the outputs of the tasks it depends on, and each task has a time limit.
+- Execution state: runs and tasks move through checked status transitions (planning, running, reviewing, completed, failed; pending, running, succeeded, failed, skipped) with timestamps, outputs, errors and token usage, kept in an in-memory store.
+- Result verification: the Reviewer agent checks the final result against the objective and returns a structured verdict (approved, summary, issues).
+- The runtime is a Python library for now: no HTTP endpoint calls it yet. Tests mock the LLM and make no network calls.
+
 ### Control Center (`frontend/`)
 
 - Next.js + React + TypeScript + TailwindCSS app.
@@ -263,7 +273,7 @@ flowchart TB
 
 ### Not implemented yet
 
-Agent orchestration, specialized agents, memory, retrieval, tool registry, sandboxed code execution, authentication, rate limiting, the API gateway and the WebSocket interface are **planned**, not implemented. See the [Roadmap](#roadmap).
+HTTP access to the agent runtime, the Browser and Guardian agents, memory, retrieval, tool registry, sandboxed code execution, authentication, rate limiting, the API gateway and the WebSocket interface are **planned**, not implemented. See the [Roadmap](#roadmap).
 
 ## Tech Stack
 
@@ -425,6 +435,15 @@ Used by the backend today:
 | `OLLAMA_BASE_URL` | Ollama server | `http://localhost:11434` |
 | `LLM_TIMEOUT_SECONDS` | Per-request timeout for every provider | `60` |
 
+Read by the agent runtime (`OrchestrationSettings.from_env`), which is not called by the HTTP app yet:
+
+| Variable | Purpose | Default |
+|---|---|---|
+| `MAX_PARALLEL_AGENTS` | Tasks that may run at the same time | `5` |
+| `MAX_PLAN_TASKS` | Most tasks a plan may contain | `8` |
+| `AGENT_TASK_TIMEOUT_SECONDS` | Time limit for one task | `120` |
+| `REVIEW_RESULTS` | Run the Reviewer on each result | `true` |
+
 Used by the Control Center (`frontend/`):
 
 | Variable | Purpose | Default |
@@ -440,7 +459,6 @@ Planned (not read by any code yet):
 | `DATABASE_URL` | Database connection | Local development configuration |
 | `REDIS_URL` | Redis connection | `redis://localhost:6379` |
 | `QDRANT_URL` | Qdrant connection | `http://localhost:6333` |
-| `MAX_PARALLEL_AGENTS` | Maximum concurrent agents | `5` |
 | `SANDBOX_ENABLED` | Enable sandbox execution | `true` |
 
 **Security note:** development credentials and default database passwords must never be reused in production. Configure secrets, database access, network restrictions, and sandbox isolation according to the deployment environment.
@@ -460,15 +478,15 @@ KoreAI is being developed incrementally. The following capabilities are planned 
 
 ### Phase 2 — Agent Runtime
 
-- [ ] Implement the agent execution interface.
-- [ ] Implement task planning.
-- [ ] Implement the orchestration engine.
-- [ ] Implement single-agent execution.
-- [ ] Implement multi-agent task coordination.
-- [ ] Add execution state management.
-- [ ] Implement result verification.
+- [x] Implement the agent execution interface.
+- [x] Implement task planning.
+- [x] Implement the orchestration engine.
+- [x] Implement single-agent execution.
+- [x] Implement multi-agent task coordination.
+- [x] Add execution state management.
+- [x] Implement result verification.
 - [ ] Browser agent for dynamic data extraction.
-- [ ] Reviewer agent for response validation.
+- [x] Reviewer agent for response validation.
 - [ ] Guardian agent for policy and security checks.
 
 ### Phase 3 — Knowledge and Memory
@@ -530,8 +548,8 @@ The current repository organization:
 
 ```text
 KoreAI/
-├── backend/            # FastAPI backend (Phase 1 skeleton, see backend/README.md)
-│   ├── app/            # api, core, observability + placeholders for later phases
+├── backend/            # FastAPI backend (FastAPI app, LLM layer, agent runtime; see backend/README.md)
+│   ├── app/            # api, core, observability, agents, orchestration + placeholders for later phases
 │   ├── tests/          # pytest smoke tests
 │   └── pyproject.toml
 ├── frontend/           # Control Center (Next.js); /dashboard keeps the earlier prototype
