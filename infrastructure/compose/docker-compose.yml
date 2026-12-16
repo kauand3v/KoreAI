@@ -34,6 +34,20 @@ services:
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       OPENAI_BASE_URL: ${OPENAI_BASE_URL:-}
       LLM_TIMEOUT_SECONDS: ${LLM_TIMEOUT_SECONDS:-60}
+      # Agent runtime. Empty values use the backend defaults.
+      MAX_PARALLEL_AGENTS: ${MAX_PARALLEL_AGENTS:-}
+      MAX_PLAN_TASKS: ${MAX_PLAN_TASKS:-}
+      AGENT_TASK_TIMEOUT_SECONDS: ${AGENT_TASK_TIMEOUT_SECONDS:-}
+      REVIEW_RESULTS: ${REVIEW_RESULTS:-}
+      GUARDIAN_MAX_OBJECTIVE_CHARS: ${GUARDIAN_MAX_OBJECTIVE_CHARS:-}
+      GUARDIAN_BLOCKED_PATTERNS: ${GUARDIAN_BLOCKED_PATTERNS:-}
+      GUARDIAN_DETECT_SECRETS: ${GUARDIAN_DETECT_SECRETS:-}
+      BROWSER_ALLOWED_DOMAINS: ${BROWSER_ALLOWED_DOMAINS:-}
+      # HTTP access to runs (/api/v1/runs). Off unless enabled with a key of
+      # at least 32 characters.
+      RUNS_API_ENABLED: ${RUNS_API_ENABLED:-false}
+      RUNS_API_KEY: ${RUNS_API_KEY:-}
+      RUNS_API_MAX_ACTIVE: ${RUNS_API_MAX_ACTIVE:-10}
       # Connection settings for the data services. The Phase 1 backend does not
       # use them yet; persistence (Postgres) and RAG (Qdrant) arrive in later phases.
       DATABASE_URL: ${DATABASE_URL:-postgresql://koreai:koreai@postgres:5432/koreai}

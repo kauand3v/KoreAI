@@ -255,7 +255,10 @@ flowchart TB
 - Orchestration engine: single-agent execution (one named agent, no planning) and multi-agent execution of a plan, where independent tasks run concurrently up to `MAX_PARALLEL_AGENTS`, each task gets the outputs of the tasks it depends on, and each task has a time limit.
 - Execution state: runs and tasks move through checked status transitions (planning, running, reviewing, completed, failed; pending, running, succeeded, failed, skipped) with timestamps, outputs, errors and token usage, kept in an in-memory store.
 - Result verification: the Reviewer agent checks the final result against the objective and returns a structured verdict (approved, summary, issues).
-- The runtime is a Python library for now: no HTTP endpoint calls it yet. Tests mock the LLM and make no network calls.
+- Guardian agent: rule-based policy and security checks, with no LLM call. It blocks objectives over a length limit or matching operator-defined patterns before any model is called, and drops task outputs that contain credentials or private keys (or blocked patterns) before they are passed to other agents, stored or returned.
+- Browser agent: fetches the web pages named in its task (static HTML and plain text, no JavaScript) and extracts the requested data with the LLM. Off unless `BROWSER_ALLOWED_DOMAINS` lists domains; private and loopback addresses, other ports, non-text content, oversized pages and unchecked redirects are refused.
+- HTTP access to runs (`POST /api/v1/runs`, `GET /api/v1/runs`, `GET /api/v1/runs/{id}`): runs start in the background and are polled. **Off by default.** When enabled it requires a shared API key and caps the runs in flight; it is not user authentication (Phase 5), and every run spends LLM tokens.
+- Tests mock the LLM, HTTP and DNS and make no network calls.
 
 ### Control Center (`frontend/`)
 
@@ -273,7 +276,7 @@ flowchart TB
 
 ### Not implemented yet
 
-HTTP access to the agent runtime, the Browser and Guardian agents, memory, retrieval, tool registry, sandboxed code execution, authentication, rate limiting, the API gateway and the WebSocket interface are **planned**, not implemented. See the [Roadmap](#roadmap).
+User authentication for the runs API, JavaScript rendering in the Browser agent, memory, retrieval, tool registry, sandboxed code execution, authentication, rate limiting, the API gateway and the WebSocket interface are **planned**, not implemented. See the [Roadmap](#roadmap).
 
 ## Tech Stack
 
@@ -435,7 +438,7 @@ Used by the backend today:
 | `OLLAMA_BASE_URL` | Ollama server | `http://localhost:11434` |
 | `LLM_TIMEOUT_SECONDS` | Per-request timeout for every provider | `60` |
 
-Read by the agent runtime (`OrchestrationSettings.from_env`), which is not called by the HTTP app yet:
+Agent runtime (read when the runs API is enabled, or by code that calls the `from_env` helpers):
 
 | Variable | Purpose | Default |
 |---|---|---|
@@ -443,6 +446,14 @@ Read by the agent runtime (`OrchestrationSettings.from_env`), which is not calle
 | `MAX_PLAN_TASKS` | Most tasks a plan may contain | `8` |
 | `AGENT_TASK_TIMEOUT_SECONDS` | Time limit for one task | `120` |
 | `REVIEW_RESULTS` | Run the Reviewer on each result | `true` |
+| `GUARDIAN_MAX_OBJECTIVE_CHARS` | Longest objective the Guardian accepts | `20000` |
+| `GUARDIAN_BLOCKED_PATTERNS` | JSON list of regular expressions to block in objectives and outputs | none |
+| `GUARDIAN_DETECT_SECRETS` | Block outputs that contain credentials or private keys | `true` |
+| `BROWSER_ALLOWED_DOMAINS` | Comma-separated domains the Browser agent may fetch; empty keeps it off | none |
+| `BROWSER_MAX_PAGES` / `BROWSER_MAX_BYTES` / `BROWSER_TIMEOUT_SECONDS` | Browser limits per task / page / request | `3` / `1000000` / `15` |
+| `RUNS_API_ENABLED` | Mount `/api/v1/runs` | `false` |
+| `RUNS_API_KEY` | Shared key for `X-API-Key`, at least 32 characters; required when enabled | none |
+| `RUNS_API_MAX_ACTIVE` | Most runs in flight through the API | `10` |
 
 Used by the Control Center (`frontend/`):
 
@@ -485,9 +496,9 @@ KoreAI is being developed incrementally. The following capabilities are planned 
 - [x] Implement multi-agent task coordination.
 - [x] Add execution state management.
 - [x] Implement result verification.
-- [ ] Browser agent for dynamic data extraction.
+- [x] Browser agent for dynamic data extraction (static pages from allowed domains; no JavaScript rendering yet).
 - [x] Reviewer agent for response validation.
-- [ ] Guardian agent for policy and security checks.
+- [x] Guardian agent for policy and security checks.
 
 ### Phase 3 — Knowledge and Memory
 

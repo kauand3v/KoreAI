@@ -27,11 +27,11 @@ ruff format --check .
 | Path | Status |
 | --- | --- |
 | `app/main.py` | FastAPI app factory (`create_app`) and `app` instance. |
-| `app/api/` | Routers. `GET /health` is implemented. |
+| `app/api/` | Routers: `GET /health`, and `/api/v1/runs` when enabled. |
 | `app/core/` | Settings (env vars, `.env`) and logging. |
 | `app/core/llm/` | Model provider abstraction: base interface, Ollama and OpenAI adapters, model selection and fallback. |
 | `app/observability/` | Request timing middleware (`X-Process-Time-Ms` header + log line). |
-| `app/agents/` | Agent execution interface, built-in specialists, Reviewer, agent registry. |
+| `app/agents/` | Agent execution interface, specialists, Reviewer, Guardian, Browser, registry. |
 | `app/orchestration/` | Planner, plans, orchestration engine, execution state. |
 | `app/knowledge/`, `app/memory/` | Placeholders, Phase 3. |
 | `app/tools/`, `app/integrations/` | Placeholders, Phase 4. |
@@ -58,6 +58,17 @@ which roadmap phase. `tests/test_package_layout.py` keeps that layout in place.
 | `MAX_PLAN_TASKS` | Agent runtime: most tasks a plan may contain | `8` |
 | `AGENT_TASK_TIMEOUT_SECONDS` | Agent runtime: time limit for one task | `120` |
 | `REVIEW_RESULTS` | Agent runtime: run the Reviewer on each result | `true` |
+| `GUARDIAN_MAX_OBJECTIVE_CHARS` | Guardian: longest objective accepted | `20000` |
+| `GUARDIAN_BLOCKED_PATTERNS` | Guardian: JSON list of regexes blocked in objectives and outputs | none |
+| `GUARDIAN_DETECT_SECRETS` | Guardian: block outputs containing credentials | `true` |
+| `BROWSER_ALLOWED_DOMAINS` | Browser: comma-separated allowed domains; empty = agent off | none |
+| `BROWSER_MAX_PAGES` | Browser: most URLs per task | `3` |
+| `BROWSER_MAX_BYTES` | Browser: largest page body | `1000000` |
+| `BROWSER_MAX_CHARS_PER_PAGE` | Browser: page text passed to the LLM | `20000` |
+| `BROWSER_TIMEOUT_SECONDS` | Browser: per-request timeout | `15` |
+| `RUNS_API_ENABLED` | Mount `/api/v1/runs` | `false` |
+| `RUNS_API_KEY` | Shared `X-API-Key`, at least 32 characters | none |
+| `RUNS_API_MAX_ACTIVE` | Most runs in flight through the API (`429` beyond) | `10` |
 
 ## Model provider abstraction (`app/core/llm/`)
 
@@ -124,6 +135,8 @@ What happens in one run:
 | `LLMAgent` (one LLM call per task) | `app/agents/llm_agent.py` |
 | Researcher, Analyst, Developer, Creative | `app/agents/specialists.py` |
 | `ReviewerAgent`, `ReviewVerdict` | `app/agents/reviewer.py` |
+| `GuardianAgent`, `GuardianPolicy` | `app/agents/guardian.py` |
+| `BrowserAgent`, `SafeFetcher` | `app/agents/browser.py` |
 | `Planner`, `Plan` | `app/orchestration/planner.py`, `plan.py` |
 | `Orchestrator`, `build_orchestrator` | `app/orchestration/engine.py` |
 | `Run`, `TaskState`, `InMemoryRunStore` | `app/orchestration/state.py` |
@@ -132,21 +145,71 @@ Every run records per-task status, timestamps, model, output, error and token
 usage, plus a total (`run.usage`). Runs are kept in memory only, so they are
 lost on restart.
 
-Limits of this phase, on purpose:
+### Guardian agent
 
-- Agents have no tools, web access, document retrieval or code execution
-  (Phases 3 and 4). Their prompts tell them so and forbid invented sources.
-- The Reviewer judges the text only; it cannot check claims against documents
-  until citations exist (Phase 3).
-- No HTTP endpoint runs agents yet. Exposing one means spending LLM budget per
-  request, so it should come with authentication and rate limits (Phase 5) or
-  an explicit decision to expose it in development only.
-- No Browser or Guardian agent, no retries beyond the model router's fallback,
-  no persistence, no streaming.
+Rule-based, no LLM call, so it is predictable and cannot be argued out of a
+rule. On by default in `build_orchestrator`.
 
-Tests in `tests/runtime/` cover each piece with a scripted LLM client and fake
-agents, including parallelism, the concurrency limit, timeouts, failure
-propagation, plan validation and a full planner → agents → reviewer run.
+- Objectives longer than `GUARDIAN_MAX_OBJECTIVE_CHARS`, or matching one of
+  `GUARDIAN_BLOCKED_PATTERNS`, fail the run before any model is called.
+- A task output that contains a credential (private keys, AWS, GitHub,
+  OpenAI, Anthropic, Slack, Google keys) or a blocked pattern fails its task.
+  The output is dropped: it is not stored, passed to other agents or
+  returned. Findings (`run.guardian_findings`) name the rule, never the text.
+
+### Browser agent
+
+Registered only when `BROWSER_ALLOWED_DOMAINS` is set. The planner sees the
+allowed domains in its description and must put full URLs in the
+instruction. For each URL the agent fetches the page, converts HTML to text
+(scripts and styles dropped) and asks the LLM to extract what the task asks,
+citing URLs and treating page text as untrusted data.
+
+Every request is checked: `http`/`https` on default ports only, host in the
+allowlist (subdomains included), every resolved address public (no
+loopback, private, link-local or metadata addresses), at most 3 redirects
+each checked again, `text/html` or `text/plain` only, body capped at
+`BROWSER_MAX_BYTES`. It does not run JavaScript. Known gap: the address is
+checked before connecting, so DNS rebinding is not prevented; the allowlist
+is the main control.
+
+### HTTP access (`/api/v1/runs`)
+
+> **Off by default.** Every run spends LLM tokens, and there is no user
+> authentication before Phase 5. Enable it only where you control who can
+> reach the backend.
+
+With `RUNS_API_ENABLED=true` and `RUNS_API_KEY` (32+ characters, e.g.
+`openssl rand -hex 32`), every request needs `X-API-Key: <key>`:
+
+```bash
+curl -X POST localhost:8000/api/v1/runs -H "X-API-Key: $RUNS_API_KEY" \
+  -H 'content-type: application/json' \
+  -d '{"objective": "Summarise the risks in this notice: ...", "agent": null}'
+# 202 {"id": "...", "status": "planning", ...}
+curl localhost:8000/api/v1/runs/<id> -H "X-API-Key: $RUNS_API_KEY"   # poll until completed/failed
+curl localhost:8000/api/v1/runs -H "X-API-Key: $RUNS_API_KEY"        # recent runs
+```
+
+Runs execute in the background; at most `RUNS_API_MAX_ACTIVE` at once
+(`429` beyond). An unknown `agent` or a blank objective is `422`. Runs live
+in memory and are cancelled (marked failed) when the server stops.
+
+Limits, on purpose:
+
+- Specialists have no tools, document retrieval or code execution (Phases 3
+  and 4). Their prompts tell them so and forbid invented sources.
+- The Reviewer judges the text only; it cannot check claims against
+  documents until citations exist (Phase 3).
+- The API key is a shared secret, not per-user authentication, RBAC or
+  tenant isolation (Phase 5).
+- No persistence, streaming or retries beyond the model router's fallback.
+
+Tests in `tests/runtime/` and `tests/test_runs_api.py` cover each piece with
+a scripted LLM client, fake agents, mocked HTTP and a fake DNS resolver,
+including parallelism, limits, timeouts, cancellation, plan validation,
+Guardian rules, Browser network restrictions, the API key and a full
+planner → agents → reviewer run.
 
 ## `GET /health`
 
