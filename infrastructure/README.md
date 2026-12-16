@@ -45,6 +45,6 @@ development only. Never reuse them in production. Do not commit `.env` files.
 
 ## Not here yet
 
-The legacy `docker/` folder at the repository root (Redis config, Grafana dashboard)
+The legacy `prototypes/docker/` folder (Redis config, Grafana dashboard)
 belongs to the earlier prototypes and is not wired into this stack. Redis, Grafana,
 and a production deployment setup are out of scope for Phase 1.

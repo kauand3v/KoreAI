@@ -230,7 +230,7 @@ flowchart TB
 7. The orchestration engine consolidates the results.
 8. The final response is returned through the gateway as JSON or a streamed response.
 
-> The diagram above describes the intended platform architecture. It is **not implemented yet**: today the repository contains a FastAPI backend skeleton and experimental prototypes (see [Current Features](#current-features) and [Development Status](#development-status)). The target platform additionally introduces a dedicated Control Center, Slack integration, an explicit Reviewer stage, and a consolidated FastAPI backend — see the roadmap and target structure below.
+> The diagram above describes the intended platform architecture. It is **not implemented yet**: today the repository contains a FastAPI backend skeleton with a model provider abstraction, an initial Control Center, and experimental prototypes (see [Current Features](#current-features) and [Development Status](#development-status)). The target platform additionally introduces a dedicated Control Center, Slack integration, an explicit Reviewer stage, and a consolidated FastAPI backend — see the roadmap and target structure below.
 
 ## Current Features
 
@@ -245,6 +245,21 @@ flowchart TB
 - Request timing middleware: logs each request and returns its duration in the `X-Process-Time-Ms` header.
 - Package layout from the target structure (`api`, `core`, `agents`, `orchestration`, `knowledge`, `memory`, `tools`, `integrations`, `security`, `observability`). Packages for later phases are documented placeholders with no functionality.
 - Smoke tests with `pytest` for the health endpoint, settings and package layout.
+- Model provider abstraction (`app/core/llm/`): `LLMProvider` interface, Ollama and OpenAI (Chat Completions) adapters, model selection by `<provider>/<model>`, ordered fallback on outages, timeouts, rate limits and auth errors, and per-call logging of model, latency and token counts. It is not exposed through an HTTP endpoint yet.
+
+### Control Center (`frontend/`)
+
+- Next.js + React + TypeScript + TailwindCSS app.
+- Overview page that polls the backend health and shows Healthy, Degraded or Unreachable, with version, environment and latency.
+- Server-side `/api/health` route that calls the backend, so the browser never calls it directly.
+- The earlier experimental dashboard is kept at `/dashboard` with simulated data; it is not connected to the backend.
+- Tests with Vitest and Testing Library.
+
+### Infrastructure and CI
+
+- Dockerfiles for the backend and the Control Center (non-root, with health checks).
+- Docker Compose stack in `infrastructure/compose/`: backend, Control Center, Qdrant, Postgres, and Ollama as an opt-in profile.
+- GitHub Actions workflow: backend lint (ruff) and tests (pytest, Python 3.11 and 3.12), frontend lint, typecheck, tests and build, compose validation and image builds.
 
 ### Not implemented yet
 
@@ -284,11 +299,12 @@ This initial use case provides a concrete environment for developing and testing
 
 ## Quick Start
 
-What runs today is the FastAPI backend. Instructions for the Control Center, Docker Compose and the full stack will be added here as those parts land.
+What runs today: the FastAPI backend (`/health` and the model provider abstraction) and the Control Center, a status page that shows the backend health. The fastest way to start both is Docker Compose; you can also run each part by hand.
 
 ### Prerequisites
 
-- Python 3.11 or newer.
+- Docker with Docker Compose, for the full stack.
+- Python 3.11 or newer and Node.js 20 or newer, to run the parts by hand.
 
 ### 1. Clone the repository
 
@@ -297,7 +313,31 @@ git clone https://github.com/kauand3v/KoreAI.git
 cd KoreAI
 ```
 
-### 2. Install and start the backend
+### 2. Option A: start the full stack with Docker Compose
+
+```bash
+cp infrastructure/compose/.env.example infrastructure/compose/.env   # optional overrides
+docker compose -f infrastructure/compose/docker-compose.yml up -d --build
+docker compose -f infrastructure/compose/docker-compose.yml ps
+```
+
+| Service | URL |
+|---|---|
+| Control Center | <http://localhost:3000> |
+| Backend | <http://localhost:8000/health>, docs at <http://localhost:8000/docs> |
+| Qdrant | <http://localhost:6333> (started, not used by the backend yet) |
+| Postgres | `localhost:5432` (started, not used by the backend yet) |
+
+To run local models, add the Ollama service with `--profile ollama` and pull a model:
+
+```bash
+docker compose -f infrastructure/compose/docker-compose.yml --profile ollama up -d
+docker compose -f infrastructure/compose/docker-compose.yml exec ollama ollama pull llama3.1
+```
+
+Stop with `down`, or `down -v` to also delete the volumes. See [`infrastructure/README.md`](infrastructure/README.md).
+
+### 3. Option B: install and start the backend by hand
 
 ```bash
 cd backend
@@ -325,7 +365,7 @@ pip install -e ".[dev]"
 uvicorn app.main:app --reload --port 8000
 ```
 
-### 3. Check that it is up
+Check that it is up:
 
 ```bash
 curl http://localhost:8000/health
@@ -337,14 +377,36 @@ curl http://localhost:8000/health
 
 Interactive API docs are served at <http://localhost:8000/docs>.
 
+Then, in another terminal, start the Control Center:
+
+```bash
+cd frontend
+npm ci
+npm run dev        # http://localhost:3000, reads the backend from API_URL (default http://localhost:8000)
+```
+
 ### 4. Run the tests
+
+Backend, from `backend/`:
 
 ```bash
 pytest
 ruff check .
+ruff format --check .
 ```
 
-See [`backend/README.md`](backend/README.md) for details.
+Frontend, from `frontend/`:
+
+```bash
+npm run lint
+npm run typecheck
+npm test
+npm run build
+```
+
+The same checks run in CI on every pull request and on pushes to `main` (`.github/workflows/ci.yml`), together with a validation of the compose file and a build of both Docker images.
+
+See [`backend/README.md`](backend/README.md) and [`frontend/README.md`](frontend/README.md) for details.
 
 ## Environment Variables
 
@@ -356,16 +418,25 @@ Used by the backend today:
 | `LOG_LEVEL` | Python log level | `INFO` |
 | `APP_NAME` | Title shown in the OpenAPI docs | `KoreAI` |
 | `SERVICE_NAME` | `service` field of `/health` | `koreai-backend` |
+| `DEFAULT_MODEL` | Primary model, as `<provider>/<model>` | `ollama/llama3.1` |
+| `FALLBACK_MODEL` | Fallback models, comma-separated, tried in order | None |
+| `OPENAI_API_KEY` | Enables the `openai` provider | None |
+| `OPENAI_BASE_URL` | OpenAI or OpenAI-compatible endpoint | `https://api.openai.com/v1` |
+| `OLLAMA_BASE_URL` | Ollama server | `http://localhost:11434` |
+| `LLM_TIMEOUT_SECONDS` | Per-request timeout for every provider | `60` |
+
+Used by the Control Center (`frontend/`):
+
+| Variable | Purpose | Default |
+|---|---|---|
+| `API_URL` | Backend base URL, read by the Next.js server at runtime | `http://localhost:8000` |
 
 Planned (not read by any code yet):
 
 | Variable | Purpose | Default |
 |---|---|---|
-| `OPENAI_API_KEY` | OpenAI provider credentials | None |
 | `ANTHROPIC_API_KEY` | Anthropic provider credentials | None |
 | `GOOGLE_API_KEY` | Google provider credentials | None |
-| `DEFAULT_MODEL` | Default LLM selection | Configurable |
-| `FALLBACK_MODEL` | Fallback LLM selection | Configurable |
 | `DATABASE_URL` | Database connection | Local development configuration |
 | `REDIS_URL` | Redis connection | `redis://localhost:6379` |
 | `QDRANT_URL` | Qdrant connection | `http://localhost:6333` |
@@ -383,9 +454,9 @@ KoreAI is being developed incrementally. The following capabilities are planned 
 - [ ] Consolidate repository architecture.
 - [x] Establish Python packaging and backend structure.
 - [x] Implement FastAPI application (app factory and `/health`).
-- [ ] Implement model provider abstraction.
-- [ ] Establish automated testing and CI.
-- [ ] Create the initial Control Center.
+- [x] Implement model provider abstraction (base interface, Ollama and OpenAI adapters, model selection and fallback).
+- [x] Establish automated testing and CI (pytest, vitest, ruff, ESLint, GitHub Actions).
+- [x] Create the initial Control Center (status overview of the backend health).
 
 ### Phase 2 — Agent Runtime
 
@@ -463,10 +534,14 @@ KoreAI/
 │   ├── app/            # api, core, observability + placeholders for later phases
 │   ├── tests/          # pytest smoke tests
 │   └── pyproject.toml
-├── frontend/           # Next.js prototype (dashboard, charts, policy form)
+├── frontend/           # Control Center (Next.js); /dashboard keeps the earlier prototype
+├── infrastructure/
+│   └── compose/        # docker-compose.yml: backend, frontend, Qdrant, Postgres, optional Ollama
 ├── prototypes/         # Experimental prototypes, not wired into the backend
 │   ├── kore-ai/        # proxy, .kore policy parser, Go proxy, Guardian security modules
 │   └── docker/         # early Docker/Redis files
+├── .github/
+│   └── workflows/      # ci.yml: lint, tests, builds
 ├── .gitignore
 └── README.md
 ```
