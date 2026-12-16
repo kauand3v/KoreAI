@@ -2,8 +2,8 @@
 
 An agent receives one :class:`AgentTask` and returns one :class:`AgentResult`.
 The orchestration engine only talks to agents through this interface, so
-LLM-backed agents, scripted agents in tests and future specialised agents
-(for example ones that use tools in Phase 4) are interchangeable.
+LLM-backed agents (with or without tools), scripted agents in tests and
+custom agents are interchangeable.
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 
 from app.core.llm import ChatRequest, ChatResponse, ModelRef, Usage
 from app.knowledge.citations import Citation
+from app.tools.base import ToolCallRecord
 
 
 class ChatClient(Protocol):
@@ -54,6 +55,11 @@ class AgentTask(BaseModel):
     tenant_id: str | None = None
     #: Earlier messages of the conversation, oldest first (conversation memory).
     history: list[HistoryMessage] = Field(default_factory=list)
+    #: Run the task belongs to; recorded with tool calls and approval requests.
+    run_id: str | None = None
+    #: Filled by the agent as it calls tools, so every call is recorded with
+    #: the task even when the task fails or times out after a call ran.
+    tool_calls: list[ToolCallRecord] = Field(default_factory=list)
 
 
 class AgentResult(BaseModel):

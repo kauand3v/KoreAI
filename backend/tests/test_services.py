@@ -1,6 +1,8 @@
 """Wiring of the default services from environment variables (no network)."""
 
 import asyncio
+import json
+from pathlib import Path
 
 import pytest
 
@@ -33,6 +35,15 @@ def clean_env(monkeypatch):
         "BROWSER_ALLOWED_DOMAINS",
         "QDRANT_URL",
         "QDRANT_COLLECTION",
+        "TOOLS_CONFIG_PATH",
+        "CRM_API_TOKEN",
+        "SLACK_BOT_TOKEN",
+        "SLACK_SIGNING_SECRET",
+        "SLACK_ALLOWED_CHANNELS",
+        "SLACK_EVENTS_ENABLED",
+        "SLACK_TENANT_ID",
+        "SLACK_APPROVALS_CHANNEL",
+        "SLACK_APPROVER_IDS",
     ):
         monkeypatch.delenv(key, raising=False)
 
@@ -69,3 +80,81 @@ def test_an_embedding_model_without_its_provider_fails_at_startup(tmp_path, monk
     monkeypatch.setenv("EMBEDDING_MODEL", "openai/text-embedding-3-small")
     with pytest.raises(ConfigurationError, match="openai"):
         default_services(settings(tmp_path, knowledge_enabled=True))
+
+
+EXAMPLE_TOOLS = Path(__file__).resolve().parents[1] / "tools.example.json"
+SLACK_ENV = {
+    "SLACK_BOT_TOKEN": "xoxb-1234-5678-abcdefghijkl",
+    "SLACK_SIGNING_SECRET": "s" * 32,
+    "SLACK_ALLOWED_CHANNELS": "C0SALES:sales",
+    "SLACK_EVENTS_ENABLED": "true",
+    "SLACK_APPROVALS_CHANNEL": "C0APPROVE",
+    "SLACK_APPROVER_IDS": "U0ALICE",
+}
+
+
+def test_tools_and_slack_are_wired_from_env(tmp_path, monkeypatch):
+    from app.integrations.slack import SlackEventHandler, SlackInteractionHandler
+    from app.tools import SQLiteApprovalStore
+
+    config = json.loads(EXAMPLE_TOOLS.read_text())
+    config["permissions"]["creative"] = ["slack.post_message"]
+    path = tmp_path / "tools.json"
+    path.write_text(json.dumps(config))
+    monkeypatch.setenv("TOOLS_CONFIG_PATH", str(path))
+    monkeypatch.setenv("CRM_API_TOKEN", "crm-token")
+    for key, value in SLACK_ENV.items():
+        monkeypatch.setenv(key, value)
+
+    services = default_services(settings(tmp_path, tools_enabled=True))
+
+    tooling = services.tooling
+    assert tooling.registry.names() == [
+        "crm.add_note",
+        "crm.find_contacts",
+        "slack.post_message",
+        "slack.read_messages",
+    ]
+    assert isinstance(tooling.approvals.store, SQLiteApprovalStore)
+    agents = services.orchestrator.agents
+    assert [t.name for t in agents.get("creative").toolbox.tools] == ["slack.post_message"]
+    assert agents.get("developer").toolbox is None
+    assert tooling.executor.guard is services.orchestrator.guardian
+    assert isinstance(services.slack.events, SlackEventHandler)
+    assert isinstance(services.slack.interactions, SlackInteractionHandler)
+    assert (tmp_path / "data" / "koreai.db").exists()
+    asyncio.run(services.close())
+
+
+def test_tools_without_a_config_file_fail_at_startup(tmp_path, monkeypatch):
+    from app.tools import ToolsConfigError
+
+    monkeypatch.setenv("TOOLS_CONFIG_PATH", str(tmp_path / "missing.json"))
+    with pytest.raises(ToolsConfigError, match="not found"):
+        default_services(settings(tmp_path, tools_enabled=True))
+
+
+def test_a_missing_connector_secret_fails_at_startup(tmp_path, monkeypatch):
+    monkeypatch.setenv("TOOLS_CONFIG_PATH", str(EXAMPLE_TOOLS))
+    with pytest.raises(ValueError, match="CRM_API_TOKEN"):
+        default_services(settings(tmp_path, tools_enabled=True))
+
+
+def test_slack_approvals_need_tools(tmp_path, monkeypatch):
+    for key, value in SLACK_ENV.items():
+        monkeypatch.setenv(key, value)
+    with pytest.raises(ValueError, match="SLACK_APPROVALS_CHANNEL requires TOOLS_ENABLED"):
+        default_services(settings(tmp_path))
+
+
+def test_slack_events_alone(tmp_path, monkeypatch):
+    for key, value in SLACK_ENV.items():
+        if key not in ("SLACK_APPROVALS_CHANNEL", "SLACK_APPROVER_IDS"):
+            monkeypatch.setenv(key, value)
+
+    services = default_services(settings(tmp_path))
+
+    assert services.tooling is None
+    assert services.slack.events is not None and services.slack.interactions is None
+    assert services.orchestrator.agents.get("analyst").toolbox is None
+    asyncio.run(services.close())

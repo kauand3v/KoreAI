@@ -19,6 +19,7 @@ from pydantic import BaseModel, Field, computed_field
 from app.agents import GuardianFinding, Review
 from app.core.llm import Usage
 from app.knowledge.citations import Citation, sort_citations
+from app.tools import ToolCallRecord, ToolCallStatus
 
 from .plan import Plan
 
@@ -76,6 +77,8 @@ class TaskState(BaseModel):
     usage: Usage = Field(default_factory=Usage)
     #: Document passages cited in ``output``, with run-wide labels.
     citations: list[Citation] = Field(default_factory=list)
+    #: Tool calls the agent made, in order, whatever their outcome.
+    tool_calls: list[ToolCallRecord] = Field(default_factory=list)
     started_at: datetime | None = None
     finished_at: datetime | None = None
 
@@ -161,6 +164,17 @@ class Run(BaseModel):
     @property
     def finished(self) -> bool:
         return self.status in (RunStatus.COMPLETED, RunStatus.FAILED)
+
+    @computed_field
+    @property
+    def approval_requests(self) -> list[str]:
+        """Ids of the approvals this run's tool calls asked for (see ``/api/v1/approvals``)."""
+        return [
+            call.approval_id
+            for task in self.tasks
+            for call in task.tool_calls
+            if call.status is ToolCallStatus.PENDING_APPROVAL and call.approval_id
+        ]
 
     @computed_field
     @property

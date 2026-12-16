@@ -20,6 +20,8 @@ out/
 .env
 .env.*
 !.env.example
+infrastructure/compose/connectors.env
+infrastructure/compose/config/tools.json
 
 # OS / editors
 .DS_Store

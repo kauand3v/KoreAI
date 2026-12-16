@@ -13,6 +13,7 @@ authors = [{ name = "KoreAI contributors" }]
 dependencies = [
     "fastapi>=0.115",
     "httpx>=0.27",
+    "jsonschema>=4.23",  # validates tool arguments against their JSON Schema
     "pydantic>=2.7",
     "pydantic-settings>=2.4",
     "pypdf>=7.1.1",  # parses untrusted PDFs: keep above the latest DoS fixes

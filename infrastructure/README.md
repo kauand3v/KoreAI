@@ -1,6 +1,6 @@
 # Infrastructure
 
-Local development stack for KoreAI (Phases 1 to 3).
+Local development stack for KoreAI (Phases 1 to 4).
 
 ## What is here
 
@@ -8,6 +8,8 @@ Local development stack for KoreAI (Phases 1 to 3).
 | --- | --- |
 | `compose/docker-compose.yml` | Starts backend, frontend (Control Center), Qdrant, Postgres, and optionally Ollama. |
 | `compose/.env.example` | Optional overrides for ports and backend settings. |
+| `compose/config/` | Mounted read-only at `/config` in the backend: put `tools.json` here (tools and connectors, Phase 4). |
+| `compose/connectors.env.example` | Secrets of REST connectors; copy to `connectors.env` (not committed). |
 | `../backend/Dockerfile` | FastAPI image (`uvicorn app.main:app`, port 8000, non-root, healthcheck on `/health`). |
 | `../frontend/Dockerfile` | Next.js standalone image (port 3000, non-root). |
 | `../.github/workflows/ci.yml` | CI: backend lint + tests (with a Qdrant service for the integration test), frontend lint/typecheck/test/build, compose validation and image builds. |
@@ -42,15 +44,27 @@ Knowledge also needs an embedding model; with Ollama:
 docker compose -f infrastructure/compose/docker-compose.yml exec ollama ollama pull nomic-embed-text
 ```
 
-The backend keeps its SQLite file (documents registry, conversations, runs)
-in the `backend_data` volume at `/data/koreai.db`.
+The backend keeps its SQLite file (documents registry, conversations, runs,
+approval requests) in the `backend_data` volume at `/data/koreai.db`.
+
+Tools and integrations (Phase 4) are off by default. To turn them on:
+
+```bash
+cp backend/tools.example.json infrastructure/compose/config/tools.json   # then edit it
+cp infrastructure/compose/connectors.env.example infrastructure/compose/connectors.env
+# in infrastructure/compose/.env: RUNS_API_ENABLED=true, RUNS_API_KEY=..., TOOLS_ENABLED=true
+```
+
+Slack needs the backend to be reachable from Slack over HTTPS (a tunnel in
+development); see `integrations/slack/README.md`.
 
 Stop the stack with `down`, or `down -v` to also delete the volumes.
 
 ## Security
 
 The Postgres credentials in the compose file (`koreai` / `koreai`) are for local
-development only. Never reuse them in production. Do not commit `.env` files.
+development only. Never reuse them in production. Do not commit `.env`,
+`connectors.env` or `config/tools.json`.
 
 ## Not here yet
 

@@ -8,14 +8,15 @@ from collections.abc import Awaitable, Callable
 from app.agents import Agent, AgentError, AgentResult, AgentTask
 from app.core.llm import ChatRequest, ChatResponse, LLMError, ModelRef, Usage
 
-Reply = str | LLMError | Callable[[ChatRequest], str]
+Reply = str | LLMError | ChatResponse | Callable[[ChatRequest], str]
 
 
 class ScriptedClient:
     """Stands in for ``ModelRouter``: answers from a queue or from a handler.
 
     ``replies`` are consumed in order; each is a string, an ``LLMError`` to
-    raise, or a function of the request. ``handler`` answers when the queue is
+    raise, a ready ``ChatResponse`` (e.g. with tool calls), or a function of
+    the request. ``handler`` answers when the queue is
     empty. Every request is recorded in ``requests``.
     """
 
@@ -40,6 +41,8 @@ class ScriptedClient:
             raise AssertionError("unexpected LLM call")
         if isinstance(reply, LLMError):
             raise reply
+        if isinstance(reply, ChatResponse):
+            return reply
         content = reply(request) if callable(reply) else reply
         return ChatResponse(content=content, provider="mock", model="m1", usage=self.usage)
 

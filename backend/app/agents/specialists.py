@@ -1,12 +1,13 @@
 """Built-in specialised agents from the KoreAI spec ("Specialized AI Agents").
 
 Researcher, Analyst, Developer and Creative are :class:`LLMAgent` instances
-that differ only by their system prompt. None of them has tools or code
-execution (Phase 4 and later). When a retriever is configured (Phase 3), the
-Researcher becomes a :class:`~app.agents.knowledge.KnowledgeAgent`: it
-searches the run's tenant's documents and cites the passages it uses. The
-others work from the objective, the conversation and the results of earlier
-tasks, and their prompts say so.
+that differ only by their system prompt. When a retriever is configured
+(Phase 3), the Researcher becomes a
+:class:`~app.agents.knowledge.KnowledgeAgent`: it searches the run's
+tenant's documents and cites the passages it uses. An agent granted tools in
+the tools file (Phase 4) can call them; its prompt and its description for
+the planner say which. Agents without a grant have no tools, and their
+prompts say so. None of them executes code.
 
 The Planner lives in :mod:`app.orchestration.planner` and the Reviewer in
 :mod:`app.agents.reviewer`, because they return structured data instead of
@@ -17,9 +18,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from app.tools import ToolExecutor
+
 from .base import ChatClient
-from .knowledge import KNOWLEDGE_COMMON, ChunkRetriever, KnowledgeAgent
-from .llm_agent import LLMAgent
+from .knowledge import ChunkRetriever, KnowledgeAgent, knowledge_prompt
+from .llm_agent import TOOLS_NOTICE, LLMAgent
 
 _COMMON = (
     "You are one agent in KoreAI, a platform where several specialised agents work "
@@ -29,6 +32,13 @@ _COMMON = (
     "what is missing instead of inventing it. Never invent sources, citations, numbers "
     "or quotes."
 )
+_COMMON_WITH_TOOLS = _COMMON.replace(
+    "You have no tools, no web access and no document retrieval: work from the objective, "
+    "the conversation and the task results you are given.",
+    "You have no web access and no document retrieval; the only tools you have are those "
+    "provided with this request. Work from the objective, the conversation, the task "
+    "results you are given and your tool results.",
+)
 
 
 @dataclass(frozen=True)
@@ -37,8 +47,11 @@ class AgentSpec:
     description: str
     instructions: str
 
-    def system_prompt(self) -> str:
-        return f"{_COMMON}\n\nYour role: {self.name}. {self.instructions}"
+    def system_prompt(self, *, tools: bool = False) -> str:
+        role = f"Your role: {self.name}. {self.instructions}"
+        if tools:
+            return f"{_COMMON_WITH_TOOLS}\n{TOOLS_NOTICE}\n\n{role}"
+        return f"{_COMMON}\n\n{role}"
 
 
 SPECIALISTS: tuple[AgentSpec, ...] = (
@@ -81,25 +94,35 @@ RESEARCHER_WITH_DOCUMENTS = AgentSpec(
 
 
 def build_specialists(
-    client: ChatClient, *, retriever: ChunkRetriever | None = None
+    client: ChatClient,
+    *,
+    retriever: ChunkRetriever | None = None,
+    tools: ToolExecutor | None = None,
 ) -> list[LLMAgent]:
     """Create the built-in specialised agents, all using ``client``.
 
-    With ``retriever``, the Researcher searches the tenant's documents.
+    With ``retriever``, the Researcher searches the tenant's documents. With
+    ``tools``, each agent gets the tools granted to it, and its description
+    lists them so the planner can route tasks that need them.
     """
     agents: list[LLMAgent] = []
     for spec in SPECIALISTS:
+        toolbox = tools.toolbox(spec.name) if tools is not None else None
         if spec.name == "researcher" and retriever is not None:
-            knowledge = RESEARCHER_WITH_DOCUMENTS
-            agents.append(
-                KnowledgeAgent(
-                    knowledge.name,
-                    knowledge.description,
-                    f"{KNOWLEDGE_COMMON}\n\nYour role: {knowledge.name}. {knowledge.instructions}",
-                    client,
-                    retriever,
-                )
+            spec = RESEARCHER_WITH_DOCUMENTS
+            prompt = (
+                f"{knowledge_prompt(tools=toolbox is not None)}\n\n"
+                f"Your role: {spec.name}. {spec.instructions}"
             )
         else:
-            agents.append(LLMAgent(spec.name, spec.description, spec.system_prompt(), client))
+            prompt = spec.system_prompt(tools=toolbox is not None)
+        description = spec.description
+        if toolbox is not None:
+            description = f"{description} {toolbox.summary()}"
+        if spec is RESEARCHER_WITH_DOCUMENTS:
+            agents.append(
+                KnowledgeAgent(spec.name, description, prompt, client, retriever, toolbox=toolbox)
+            )
+        else:
+            agents.append(LLMAgent(spec.name, description, prompt, client, toolbox=toolbox))
     return agents

@@ -1,0 +1,48 @@
+{
+  "connectors": [
+    {
+      "name": "crm",
+      "description": "Company CRM: contacts and notes",
+      "base_url": "https://crm.example.com/api/v1",
+      "auth": {"type": "bearer", "secret_env": "CRM_API_TOKEN"},
+      "timeout_seconds": 15,
+      "operations": [
+        {
+          "name": "find_contacts",
+          "description": "Search contacts by e-mail or company name.",
+          "method": "GET",
+          "path": "/contacts",
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "email": {"type": "string", "maxLength": 254},
+              "company": {"type": "string", "maxLength": 200},
+              "limit": {"type": "integer", "minimum": 1, "maximum": 20}
+            },
+            "additionalProperties": false
+          }
+        },
+        {
+          "name": "add_note",
+          "description": "Add a note to a contact.",
+          "method": "POST",
+          "path": "/contacts/{contact_id}/notes",
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "contact_id": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$"},
+              "text": {"type": "string", "minLength": 1, "maxLength": 2000}
+            },
+            "required": ["contact_id", "text"],
+            "additionalProperties": false
+          }
+        }
+      ]
+    }
+  ],
+  "permissions": {
+    "researcher": ["crm.find_contacts"],
+    "analyst": ["crm.*"]
+  },
+  "requires_approval": {}
+}

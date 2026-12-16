@@ -1,4 +1,4 @@
-# KoreAI — local development stack (Phases 1-3).
+# KoreAI — local development stack (Phases 1-4).
 #
 # Usage, from the repository root:
 #   cp infrastructure/compose/.env.example infrastructure/compose/.env   # optional
@@ -66,10 +66,31 @@ services:
       KNOWLEDGE_MAX_PAGES: ${KNOWLEDGE_MAX_PAGES:-}
       KNOWLEDGE_TOP_K: ${KNOWLEDGE_TOP_K:-}
       KNOWLEDGE_MIN_SCORE: ${KNOWLEDGE_MIN_SCORE:-}
+      # Tools and integrations (Phase 4). TOOLS_ENABLED needs RUNS_API_ENABLED and
+      # reads config/tools.json (copy backend/tools.example.json there). Secrets of
+      # REST connectors go in connectors.env (see connectors.env.example).
+      TOOLS_ENABLED: ${TOOLS_ENABLED:-false}
+      TOOLS_CONFIG_PATH: /config/tools.json
+      TOOL_TIMEOUT_SECONDS: ${TOOL_TIMEOUT_SECONDS:-}
+      TOOL_MAX_CALLS_PER_TASK: ${TOOL_MAX_CALLS_PER_TASK:-}
+      TOOL_MAX_RESULT_CHARS: ${TOOL_MAX_RESULT_CHARS:-}
+      TOOL_APPROVAL_TTL_SECONDS: ${TOOL_APPROVAL_TTL_SECONDS:-}
+      # Slack (see integrations/slack/README.md).
+      SLACK_BOT_TOKEN: ${SLACK_BOT_TOKEN:-}
+      SLACK_SIGNING_SECRET: ${SLACK_SIGNING_SECRET:-}
+      SLACK_ALLOWED_CHANNELS: ${SLACK_ALLOWED_CHANNELS:-}
+      SLACK_EVENTS_ENABLED: ${SLACK_EVENTS_ENABLED:-false}
+      SLACK_TENANT_ID: ${SLACK_TENANT_ID:-}
+      SLACK_APPROVALS_CHANNEL: ${SLACK_APPROVALS_CHANNEL:-}
+      SLACK_APPROVER_IDS: ${SLACK_APPROVER_IDS:-}
       # Not used by the backend yet (PostgreSQL persistence is planned).
       DATABASE_URL: ${DATABASE_URL:-postgresql://koreai:koreai@postgres:5432/koreai}
+    env_file:
+      - path: ./connectors.env
+        required: false
     volumes:
       - backend_data:/data
+      - ./config:/config:ro
     depends_on:
       postgres:
         condition: service_healthy
