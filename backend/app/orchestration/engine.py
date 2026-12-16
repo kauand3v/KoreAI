@@ -15,6 +15,15 @@ Lifecycle of one :meth:`Orchestrator.run` call:
 4. **Verify.** The :class:`ReviewerAgent` checks the result against the
    objective. A rejected result still completes, with the verdict attached;
    if the review itself cannot be done the run fails and keeps the output.
+
+The :class:`GuardianAgent`, when configured, checks the objective before
+step 1 (a blocked objective fails the run before any model is called) and
+each task output in step 2 (a blocked output fails its task and is not
+stored, passed on or returned).
+
+:meth:`Orchestrator.run` executes a run and waits for it;
+:meth:`Orchestrator.submit` starts it in the background and returns the run
+at once, so callers such as the HTTP API can poll its state.
 """
 
 from __future__ import annotations
@@ -26,16 +35,22 @@ from app.agents import (
     AgentError,
     AgentRegistry,
     AgentTask,
+    BrowserAgent,
+    BrowserSettings,
     ChatClient,
+    GuardianAgent,
+    GuardianPolicy,
     ReviewerAgent,
+    SafeFetcher,
     TaskInput,
     build_specialists,
 )
+from app.agents.guardian import describe as describe_findings
 
 from .config import OrchestrationSettings
 from .plan import Plan, PlanValidationError
 from .planner import Planner, PlanningError
-from .state import InMemoryRunStore, Run, TaskState, TaskStatus
+from .state import InMemoryRunStore, Run, RunStatus, TaskState, TaskStatus
 
 logger = logging.getLogger(__name__)
 
@@ -47,11 +62,14 @@ class Orchestrator:
         planner: Planner,
         *,
         reviewer: ReviewerAgent | None = None,
+        guardian: GuardianAgent | None = None,
         settings: OrchestrationSettings | None = None,
         store: InMemoryRunStore | None = None,
     ):
         self.agents = agents
         self.planner = planner
+        self.guardian = guardian
+        self._background: set[asyncio.Task[Run]] = set()
         self.settings = settings or OrchestrationSettings()
         self.reviewer = reviewer if self.settings.review_results else None
         self.store = store or InMemoryRunStore()
@@ -69,6 +87,24 @@ class Orchestrator:
             self._slots_loop = loop
         return self._slots
 
+    def create_run(self, objective: str) -> Run:
+        """Create and store a run, after the Guardian's objective checks.
+
+        A blocked objective gives a run that is already ``failed``.
+        """
+        objective = objective.strip()
+        if not objective:
+            raise ValueError("objective must not be empty")
+        run = Run(objective=objective)
+        if self.guardian is not None:
+            findings = self.guardian.check_objective(objective)
+            if findings:
+                run.guardian_findings.extend(findings)
+                run.fail(f"blocked by guardian: {describe_findings(findings)}")
+                logger.warning("run blocked run_id=%s stage=objective", run.id)
+        self.store.save(run)
+        return run
+
     async def run(self, objective: str, *, agent: str | None = None) -> Run:
         """Execute ``objective`` and return the finished run.
 
@@ -78,11 +114,36 @@ class Orchestrator:
         run and its unfinished tasks are marked failed before the exception
         propagates, so no run is left in an active state.
         """
-        objective = objective.strip()
-        if not objective:
-            raise ValueError("objective must not be empty")
-        run = Run(objective=objective)
-        self.store.save(run)
+        return await self.execute(self.create_run(objective), agent=agent)
+
+    def submit(self, objective: str, *, agent: str | None = None) -> Run:
+        """Start a run in the background and return it immediately.
+
+        Must be called from a running event loop. Follow the run through
+        :attr:`store`; :meth:`aclose` cancels runs still in flight.
+        """
+        run = self.create_run(objective)
+        if run.status is not RunStatus.FAILED:
+            task = asyncio.create_task(self.execute(run, agent=agent), name=f"run-{run.id}")
+            self._background.add(task)
+            task.add_done_callback(self._forget)
+        return run
+
+    def _forget(self, task: asyncio.Task[Run]) -> None:
+        self._background.discard(task)
+        # The error is already logged and recorded on the run by execute().
+        if not task.cancelled():
+            task.exception()
+
+    @property
+    def active_runs(self) -> int:
+        """Background runs started by :meth:`submit` that have not finished."""
+        return len(self._background)
+
+    async def execute(self, run: Run, *, agent: str | None = None) -> Run:
+        """Execute a run made by :meth:`create_run`."""
+        if run.status in (RunStatus.COMPLETED, RunStatus.FAILED):
+            return run
         logger.info("run started run_id=%s mode=%s", run.id, "single" if agent else "planned")
         try:
             return await self._drive(run, agent)
@@ -94,6 +155,16 @@ class Orchestrator:
             run.abort(f"internal error: {type(exc).__name__}")
             logger.exception("run crashed run_id=%s", run.id)
             raise
+
+    async def aclose(self) -> None:
+        """Cancel background runs and release agents' resources."""
+        tasks = list(self._background)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        for agent in self.agents:
+            if close := getattr(agent, "aclose", None):
+                await close()
 
     async def _drive(self, run: Run, agent: str | None) -> Run:
         objective = run.objective
@@ -217,7 +288,19 @@ class Orchestrator:
             logger.exception("task crashed run_id=%s task=%s", run.id, state.id)
             state.fail(f"unexpected error: {type(exc).__name__}: {exc}")
         else:
-            state.succeed(result.output, model=result.model, usage=result.usage)
+            findings = (
+                self.guardian.check_output(result.output, task_id=state.id)
+                if self.guardian is not None
+                else []
+            )
+            if findings:
+                # The output is dropped: it is not stored, passed on or returned.
+                run.guardian_findings.extend(findings)
+                state.fail(
+                    f"blocked by guardian: {describe_findings(findings)}", usage=result.usage
+                )
+            else:
+                state.succeed(result.output, model=result.model, usage=result.usage)
         logger.info(
             "task finished run_id=%s task=%s status=%s latency_ms=%.0f",
             run.id,
@@ -238,12 +321,28 @@ def aggregate(run: Run) -> str:
 
 
 def build_orchestrator(
-    client: ChatClient, settings: OrchestrationSettings | None = None
+    client: ChatClient,
+    settings: OrchestrationSettings | None = None,
+    *,
+    guardian_policy: GuardianPolicy | None = None,
+    browser_settings: BrowserSettings | None = None,
+    fetcher: SafeFetcher | None = None,
 ) -> Orchestrator:
-    """An orchestrator with the built-in specialists, Planner and Reviewer on ``client``."""
+    """An orchestrator with the built-in agents on ``client``.
+
+    Always: the specialists, Planner, Reviewer and Guardian. The Browser agent
+    only when ``browser_settings`` allows at least one domain (or a
+    ``fetcher`` is given).
+    """
+    agents = AgentRegistry(build_specialists(client))
+    if fetcher is None and browser_settings is not None and browser_settings.enabled:
+        fetcher = SafeFetcher(browser_settings)
+    if fetcher is not None:
+        agents.register(BrowserAgent(client, fetcher))
     return Orchestrator(
-        AgentRegistry(build_specialists(client)),
+        agents,
         Planner(client),
         reviewer=ReviewerAgent(client),
+        guardian=GuardianAgent(guardian_policy),
         settings=settings,
     )

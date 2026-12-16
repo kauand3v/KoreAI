@@ -12,9 +12,9 @@ import uuid
 from datetime import UTC, datetime
 from enum import StrEnum
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, computed_field
 
-from app.agents import Review
+from app.agents import GuardianFinding, Review
 from app.core.llm import Usage
 
 from .plan import Plan
@@ -74,6 +74,7 @@ class TaskState(BaseModel):
     started_at: datetime | None = None
     finished_at: datetime | None = None
 
+    @computed_field
     @property
     def latency_ms(self) -> float | None:
         if self.started_at is None or self.finished_at is None:
@@ -118,6 +119,7 @@ class Run(BaseModel):
     output: str | None = None
     error: str | None = None
     review: Review | None = None
+    guardian_findings: list[GuardianFinding] = Field(default_factory=list)
     #: Tokens spent on the review, also when it failed to produce a verdict.
     review_usage: Usage = Field(default_factory=Usage)
     planning_usage: Usage = Field(default_factory=Usage)
@@ -130,6 +132,7 @@ class Run(BaseModel):
                 return task
         raise KeyError(task_id)
 
+    @computed_field
     @property
     def usage(self) -> Usage:
         """Tokens used by planning, every task and the review."""
