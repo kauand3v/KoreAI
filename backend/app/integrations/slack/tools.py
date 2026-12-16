@@ -1,10 +1,12 @@
 """Slack tools for agents: post a message, read recent messages.
 
 Both work only in ``SLACK_ALLOWED_CHANNELS``: the schema lists those
-channels, and each call checks again. ``slack.post_message`` is a ``write``
-tool, so by default every message waits for a human approval before it is
-sent. Text is escaped, so a model cannot produce ``@channel`` mentions or
-disguised links, and link previews are off.
+channels, and each call checks again. With ``SLACK_TENANT_ID`` set, they
+serve only runs of that tenant (the tool executor refuses other tenants).
+``slack.post_message`` is a ``write`` tool, so by default every message
+waits for a human approval before it is sent. Text is escaped, so a model
+cannot produce ``@channel`` mentions or disguised links, and link previews
+are off.
 
 Messages read from Slack are untrusted text written by people (or other
 bots): they reach the model as a tool result, which agents are told never
@@ -37,6 +39,9 @@ class _SlackTool(Tool):
     def __init__(self, settings: SlackSettings, client: SlackClient):
         self._settings = settings
         self._client = client
+        # The workspace's channels belong to the Slack tenant: with
+        # SLACK_TENANT_ID set, runs of other tenants cannot read or post there.
+        self.tenant_id = settings.tenant_id
 
     def _check_channel(self, channel: str) -> None:
         if not self._settings.is_allowed_channel(channel):

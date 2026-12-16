@@ -8,7 +8,8 @@ Environment variables (limits and where the file is):
 - ``TOOL_APPROVAL_TTL_SECONDS``: how long an approval request stays open.
 
 The tools file declares connectors, grants and approval overrides. It holds
-no secrets: connectors name the environment variable of their credentials::
+no secrets (a file containing something shaped like a credential is refused):
+connectors name the environment variable of their credentials::
 
     {
       "connectors": [{"name": "crm", "base_url": "https://crm.example.com/api",
@@ -27,6 +28,8 @@ from collections.abc import Mapping
 from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+
+from app.security.secrets import SECRET_PATTERNS
 
 from .executor import ToolLimits
 from .rest import RestConnectorConfig
@@ -56,11 +59,18 @@ class ToolsConfig(BaseModel):
     def load(cls, path: str | Path) -> ToolsConfig:
         path = Path(path)
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
+            text = path.read_text(encoding="utf-8")
+            data = json.loads(text)
         except FileNotFoundError:
             raise ToolsConfigError(f"tools file not found: {path}") from None
         except (OSError, ValueError) as exc:
             raise ToolsConfigError(f"tools file {path} is not readable JSON: {exc}") from None
+        for label, pattern in SECRET_PATTERNS.items():
+            if pattern.search(text):
+                raise ToolsConfigError(
+                    f"tools file {path} contains what looks like a {label}: the file must not "
+                    "hold credentials; name an environment variable in auth.secret_env instead"
+                )
         try:
             return cls.model_validate(data)
         except ValidationError as exc:

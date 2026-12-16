@@ -15,8 +15,9 @@ by prompt injection. It checks:
   (so an agent cannot send a credential it saw to an external system), and
   every tool result before the model sees it. Same rules as outputs.
 
-Tool permissions and human approval are enforced by the tool executor
-(:mod:`app.tools`); tenant-aware policies belong to Phase 5.
+Tool permissions, tenant-owned tools and human approval are enforced by the
+tool executor (:mod:`app.tools`). The Guardian's rules are the same for every
+tenant.
 """
 
 from __future__ import annotations
@@ -29,17 +30,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
 
-# Credential formats with a distinctive shape, so false positives are rare.
-SECRET_PATTERNS: dict[str, re.Pattern[str]] = {
-    "private key": re.compile(r"-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----"),
-    "AWS access key": re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
-    "GitHub token": re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{60,})\b"),
-    "OpenAI API key": re.compile(r"\bsk-(?!ant-)(?:proj-|svcacct-)?[A-Za-z0-9_-]{32,}\b"),
-    "Anthropic API key": re.compile(r"\bsk-ant-[A-Za-z0-9_-]{32,}\b"),
-    "Slack token": re.compile(r"\bxox[abposr]-[A-Za-z0-9-]{10,}\b"),
-    "Google API key": re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"),
-}
-
+from app.security.secrets import SECRET_PATTERNS
 
 _Target = Literal["objective", "output", "tool_arguments", "tool_result"]
 _NOUNS: dict[str, str] = {

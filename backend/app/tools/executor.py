@@ -3,7 +3,8 @@
 For each call an agent makes, :class:`ToolExecutor`, in this order:
 
 1. resolves the tool among the tools **granted to that agent** (anything
-   else, including a registered tool the agent was not granted, is denied);
+   else, including a registered tool the agent was not granted, is denied),
+   and refuses a tool that belongs to another tenant than the run's;
 2. checks the arguments are a JSON object that matches the tool's schema;
 3. asks the Guardian to check the arguments (credentials, blocked patterns),
    so an agent cannot send a secret it saw to an external system;
@@ -15,7 +16,9 @@ For each call an agent makes, :class:`ToolExecutor`, in this order:
 
 Every outcome is a :class:`~app.tools.base.ToolCallRecord`; nothing raises
 to the agent except cancellation. Calls are logged with tool, agent, run,
-status and latency, never with arguments or results.
+status and latency, never with arguments or results. Each call is also a
+``tool.call`` span in the run's trace, a ``tool.called`` audit event and a
+metric (Phase 5); none of them holds arguments or results.
 """
 
 from __future__ import annotations
@@ -32,6 +35,8 @@ from typing import Any, Protocol
 from pydantic import BaseModel, Field
 
 from app.core.llm import ToolCall, ToolDefinition
+from app.observability.tracing import span
+from app.security.audit import AuditLog, AuditOutcome
 
 from .approvals import Approval, ApprovalService
 from .base import (
@@ -80,6 +85,20 @@ class Finding(Protocol):
     detail: str
 
 
+class ToolCallObserver(Protocol):
+    """Receives one report per call (:class:`app.observability.Metrics`)."""
+
+    def tool_call(self, tool: str, status: str, seconds: float) -> None: ...
+
+
+_OUTCOMES = {
+    ToolCallStatus.EXECUTED: AuditOutcome.SUCCESS,
+    ToolCallStatus.PENDING_APPROVAL: AuditOutcome.SUCCESS,
+    ToolCallStatus.FAILED: AuditOutcome.FAILURE,
+    ToolCallStatus.DENIED: AuditOutcome.DENIED,
+}
+
+
 class ToolGuard(Protocol):
     """What the executor needs from the Guardian (:class:`app.agents.GuardianAgent`)."""
 
@@ -102,6 +121,8 @@ class ToolExecutor:
         limits: ToolLimits | None = None,
         guard: ToolGuard | None = None,
         approvals: ApprovalService | None = None,
+        audit: AuditLog | None = None,
+        metrics: ToolCallObserver | None = None,
     ):
         permissions.validate(registry)
         policy = policy or ApprovalPolicy()
@@ -112,6 +133,8 @@ class ToolExecutor:
         self.limits = limits or ToolLimits()
         self.guard = guard
         self.approvals = approvals
+        self.audit = audit
+        self.metrics = metrics
         if approvals is not None:
             approvals.bind(self.run_approved)
 
@@ -135,18 +158,24 @@ class ToolExecutor:
         tool = self.registry.by_model_name(call.name) or (
             self.registry.get(call.name) if call.name in self.registry else None
         )
-        if tool is None or not self.permissions.allowed(context.agent, tool.name):
-            record = _denied(call.name, f"tool {call.name!r} is not available to this agent")
-        elif call.invalid_arguments is not None:
-            record = _denied(tool.name, "arguments are not a JSON object")
-        else:
-            record = self._precheck(tool, call.arguments, context)
-            if record is None:
-                if self.policy.requires_approval(tool):
-                    record = await self._hold(tool, call.arguments, context)
-                else:
-                    record = await self._invoke(tool, call.arguments, context)
-        self._log(record, context, started)
+        with span("tool.call", tool=tool.name if tool else call.name) as call_span:
+            if tool is None or not self.permissions.allowed(context.agent, tool.name):
+                record = _denied(call.name, f"tool {call.name!r} is not available to this agent")
+            elif not _serves_tenant(tool, context.tenant_id):
+                record = _denied(tool.name, f"tool {tool.name!r} is not available for this tenant")
+            elif call.invalid_arguments is not None:
+                record = _denied(tool.name, "arguments are not a JSON object")
+            else:
+                record = self._precheck(tool, call.arguments, context)
+                if record is None:
+                    if self.policy.requires_approval(tool):
+                        record = await self._hold(tool, call.arguments, context)
+                    else:
+                        record = await self._invoke(tool, call.arguments, context)
+            call_span.set(status=record.status.value, approval_id=record.approval_id)
+            if record.status in (ToolCallStatus.FAILED, ToolCallStatus.DENIED):
+                call_span.fail(record.error or record.status.value)
+        self._log(record, context, started, actor=f"agent:{context.agent}")
         return record
 
     async def run_approved(self, approval: Approval) -> ToolCallRecord:
@@ -164,12 +193,14 @@ class ToolExecutor:
             tool = self.registry.get(approval.tool)
             if not self.permissions.allowed(approval.agent, tool.name):
                 record = _denied(tool.name, f"agent {approval.agent!r} may no longer use the tool")
+            elif not _serves_tenant(tool, approval.tenant_id):
+                record = _denied(tool.name, f"tool {tool.name!r} is not available for this tenant")
             else:
                 record = self._precheck(tool, approval.arguments, context) or await self._invoke(
                     tool, approval.arguments, context
                 )
         record.approval_id = approval.id
-        self._log(record, context, started)
+        self._log(record, context, started, actor=approval.decided_by or "unknown")
         return record
 
     def _precheck(
@@ -251,7 +282,10 @@ class ToolExecutor:
             return "error withheld by guardian: " + "; ".join(f.detail for f in findings)
         return error
 
-    def _log(self, record: ToolCallRecord, context: ToolContext, started: float) -> None:
+    def _log(
+        self, record: ToolCallRecord, context: ToolContext, started: float, *, actor: str
+    ) -> None:
+        elapsed = time.perf_counter() - started
         logger.info(
             "tool call tool=%s agent=%s run_id=%s task=%s status=%s latency_ms=%.0f",
             record.tool,
@@ -259,8 +293,33 @@ class ToolExecutor:
             context.run_id,
             context.task_id,
             record.status,
-            (time.perf_counter() - started) * 1000,
+            elapsed * 1000,
         )
+        if self.metrics is not None:
+            try:
+                self.metrics.tool_call(record.tool, record.status.value, elapsed)
+            except Exception:
+                logger.exception("tool metrics failed")
+        if self.audit is not None:
+            self.audit.record(
+                "tool.called",
+                actor=actor,
+                tenant_id=context.tenant_id,
+                outcome=_OUTCOMES[record.status],
+                target_type="tool",
+                target_id=record.tool,
+                details={
+                    "status": record.status.value,
+                    "agent": context.agent,
+                    "run_id": context.run_id,
+                    "task_id": context.task_id,
+                    "approval_id": record.approval_id,
+                },
+            )
+
+
+def _serves_tenant(tool: Tool, tenant_id: str | None) -> bool:
+    return tool.tenant_id is None or tool.tenant_id == tenant_id
 
 
 def _denied(tool: str, error: str, arguments: dict[str, Any] | None = None) -> ToolCallRecord:
@@ -285,10 +344,15 @@ class AgentToolbox:
     def max_calls(self) -> int:
         return self.executor.limits.max_calls_per_task
 
-    def definitions(self) -> list[ToolDefinition]:
-        """Tool definitions for the model, with whether a call needs approval."""
+    def definitions(self, tenant_id: str | None = None) -> list[ToolDefinition]:
+        """Tool definitions for the model, with whether a call needs approval.
+
+        Tools that belong to another tenant than ``tenant_id`` are left out.
+        """
         definitions = []
         for tool in self.tools:
+            if not _serves_tenant(tool, tenant_id):
+                continue
             description = tool.description.strip()
             if self.executor.policy.requires_approval(tool):
                 description += " (Needs human approval: the call is held, not run.)"

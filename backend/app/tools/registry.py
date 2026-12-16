@@ -8,8 +8,10 @@
 - :class:`ApprovalPolicy` says which calls a human must approve: by default
   every ``write`` tool and no ``read`` tool, with per-tool overrides.
 
-Tenant-level tool permissions are planned for Phase 5; here permissions are
-the same for every tenant.
+Permissions are the same for every tenant (tenant-level permissions are not
+implemented). A tool can belong to one tenant (``Tool.tenant_id``, e.g. the
+Slack tools with ``SLACK_TENANT_ID``): the executor refuses it to runs of
+other tenants.
 """
 
 from __future__ import annotations

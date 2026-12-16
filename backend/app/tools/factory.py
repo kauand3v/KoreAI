@@ -7,11 +7,12 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 
 from app.core.net import Resolver, system_resolver
+from app.security.audit import AuditLog
 
 from .approvals import ApprovalNotifier, ApprovalService, ApprovalStore, InMemoryApprovalStore
 from .base import Tool
 from .config import ToolsConfig, ToolsSettings
-from .executor import ToolExecutor, ToolGuard
+from .executor import ToolCallObserver, ToolExecutor, ToolGuard
 from .registry import ApprovalPolicy, ToolPermissions, ToolRegistry
 from .rest import RestConnector
 
@@ -43,6 +44,8 @@ def build_tooling(
     notifier: ApprovalNotifier | None = None,
     env: Mapping[str, str] | None = None,
     resolver: Resolver = system_resolver,
+    audit: AuditLog | None = None,
+    metrics: ToolCallObserver | None = None,
 ) -> Tooling:
     """Connectors from ``config`` plus ``extra_tools`` (built-in integrations).
 
@@ -59,6 +62,7 @@ def build_tooling(
         store or InMemoryApprovalStore(),
         ttl_seconds=settings.approval_ttl_seconds,
         notifier=notifier,
+        audit=audit,
     )
     executor = ToolExecutor(
         registry,
@@ -67,5 +71,7 @@ def build_tooling(
         limits=settings.limits,
         guard=guard,
         approvals=approvals,
+        audit=audit,
+        metrics=metrics,
     )
     return Tooling(executor=executor, approvals=approvals, connectors=connectors)

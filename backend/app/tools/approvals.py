@@ -18,9 +18,11 @@ The run records the call as ``pending_approval`` with the approval id, and
 the approval records the outcome.
 
 Every decision is a compare-and-set on the stored status, so two people
-approving at once run the tool once. An approval that was being executed
-when the server stopped is marked ``failed`` on the next start, because
-whether the action happened is unknown.
+approving at once run the tool once. With an audit log, every decision is
+recorded with who made it (``approval.approved``, ``approval.rejected``).
+An approval that was being executed when the server stopped is marked
+``failed`` on the next start, because whether the action happened is
+unknown.
 """
 
 from __future__ import annotations
@@ -37,6 +39,7 @@ from typing import Any, Protocol
 from pydantic import BaseModel, Field
 
 from app.core.db import SQLiteDatabase
+from app.security.audit import AuditLog, AuditOutcome
 
 from .base import Tool, ToolAccess, ToolCallRecord, ToolCallStatus, ToolContext
 
@@ -80,7 +83,8 @@ class Approval(BaseModel):
     created_at: datetime = Field(default_factory=_now)
     expires_at: datetime
     decided_at: datetime | None = None
-    #: Who decided: ``api`` (holder of the API key) or ``slack:<user id>``.
+    #: Who decided: ``key:<id>`` (an API key), ``shared-key`` (the shared
+    #: RUNS_API_KEY) or ``slack:<user id>``.
     decided_by: str | None = None
     reason: str | None = None
     result: str | None = None
@@ -316,12 +320,14 @@ class ApprovalService:
         ttl_seconds: float = 86_400,
         notifier: ApprovalNotifier | None = None,
         clock: Callable[[], datetime] = _now,
+        audit: AuditLog | None = None,
     ):
         if ttl_seconds <= 0:
             raise ValueError("ttl_seconds must be positive")
         self.store = store
         self.ttl = timedelta(seconds=ttl_seconds)
         self.notifier = notifier
+        self.audit = audit
         self._clock = clock
         self._runner: ApprovedRunner | None = None
 
@@ -427,6 +433,7 @@ class ApprovalService:
         if not self.store.replace_if(approved, ApprovalStatus.PENDING):
             raise ApprovalConflictError("approval was decided by someone else")
         logger.info("approval approved approval_id=%s by=%s", approval_id, decided_by)
+        self._audit("approval.approved", approved)
 
         try:
             record = await self._runner(approved)
@@ -474,8 +481,22 @@ class ApprovalService:
         if not self.store.replace_if(rejected, ApprovalStatus.PENDING):
             raise ApprovalConflictError("approval was decided by someone else")
         logger.info("approval rejected approval_id=%s by=%s", approval_id, decided_by)
+        self._audit("approval.rejected", rejected)
         await self._notify_decided(rejected)
         return rejected
+
+    def _audit(self, action: str, approval: Approval) -> None:
+        if self.audit is None:
+            return
+        self.audit.record(
+            action,
+            actor=approval.decided_by or "unknown",
+            tenant_id=approval.tenant_id,
+            outcome=AuditOutcome.SUCCESS,
+            target_type="approval",
+            target_id=approval.id,
+            details={"tool": approval.tool, "agent": approval.agent, "run_id": approval.run_id},
+        )
 
     def _pending(self, approval_id: str, *, tenant_id: str | None, any_tenant: bool) -> Approval:
         approval = self.get(approval_id, tenant_id=tenant_id, any_tenant=any_tenant)

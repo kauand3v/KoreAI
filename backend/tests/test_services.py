@@ -11,6 +11,7 @@ from app.core.config import Settings
 from app.knowledge import QdrantVectorStore
 from app.main import default_services
 from app.memory import SQLiteRunStore
+from app.security import SQLiteAuditStore
 
 KEY = "k" * 40
 
@@ -44,6 +45,12 @@ def clean_env(monkeypatch):
         "SLACK_TENANT_ID",
         "SLACK_APPROVALS_CHANNEL",
         "SLACK_APPROVER_IDS",
+        "SANDBOX_ENABLED",
+        "SANDBOX_RUNTIME",
+        "SANDBOX_IMAGE",
+        "RUN_TIMEOUT_SECONDS",
+        "RUN_MAX_TOKENS",
+        "TRACE_MAX_SPANS",
     ):
         monkeypatch.delenv(key, raising=False)
 
@@ -54,7 +61,11 @@ def test_phase_2_services_by_default(tmp_path):
     assert services.knowledge is None and services.conversations is None
     assert not isinstance(services.orchestrator.agents.get("researcher"), KnowledgeAgent)
     assert not isinstance(services.orchestrator.store, SQLiteRunStore)
-    assert not (tmp_path / "data").exists()
+    # Phase 5: the runs API always has its database, for API keys and the audit log.
+    assert (tmp_path / "data" / "koreai.db").exists()
+    assert isinstance(services.audit.store, SQLiteAuditStore)
+    assert services.orchestrator.audit is services.audit
+    assert services.api_keys is not None
     asyncio.run(services.close())
 
 
@@ -112,6 +123,7 @@ def test_tools_and_slack_are_wired_from_env(tmp_path, monkeypatch):
     assert tooling.registry.names() == [
         "crm.add_note",
         "crm.find_contacts",
+        "sandbox.run_python",  # Phase 5: SANDBOX_ENABLED defaults to true
         "slack.post_message",
         "slack.read_messages",
     ]
@@ -157,4 +169,28 @@ def test_slack_events_alone(tmp_path, monkeypatch):
     assert services.tooling is None
     assert services.slack.events is not None and services.slack.interactions is None
     assert services.orchestrator.agents.get("analyst").toolbox is None
+    asyncio.run(services.close())
+
+
+def test_with_api_keys_slack_needs_its_tenant(tmp_path, monkeypatch):
+    for key, value in SLACK_ENV.items():
+        if key not in ("SLACK_APPROVALS_CHANNEL", "SLACK_APPROVER_IDS"):
+            monkeypatch.setenv(key, value)
+    with pytest.raises(ValueError, match="need SLACK_TENANT_ID"):
+        default_services(settings(tmp_path, auth_mode="api_keys"))
+
+    monkeypatch.setenv("SLACK_TENANT_ID", "acme")
+    services = default_services(settings(tmp_path, auth_mode="api_keys"))
+    assert services.slack.events is not None and services.api_keys is not None
+    asyncio.run(services.close())
+
+
+def test_the_sandbox_tool_can_be_turned_off(tmp_path, monkeypatch):
+    monkeypatch.setenv("SANDBOX_ENABLED", "false")
+    monkeypatch.setenv("TOOLS_CONFIG_PATH", str(EXAMPLE_TOOLS))
+    monkeypatch.setenv("CRM_API_TOKEN", "crm-token")
+
+    services = default_services(settings(tmp_path, tools_enabled=True))
+
+    assert "sandbox.run_python" not in services.tooling.registry.names()
     asyncio.run(services.close())

@@ -242,22 +242,22 @@ flowchart TB
 - FastAPI application built by an app factory (`app.main:create_app`, instance `app.main:app`).
 - `GET /health` liveness endpoint returning service name, version, environment and timestamp.
 - Settings loaded from environment variables and an optional `.env` file (Pydantic Settings).
-- Request timing middleware: logs each request and returns its duration in the `X-Process-Time-Ms` header.
-- Package layout from the target structure (`api`, `core`, `agents`, `orchestration`, `knowledge`, `memory`, `tools`, `integrations`, `security`, `observability`). `security` is a documented placeholder for Phase 5, with no functionality.
+- Request middleware: gives each request an id (`X-Request-ID`, also in every log line), logs it and returns its duration in the `X-Process-Time-Ms` header.
+- Package layout from the target structure (`api`, `core`, `agents`, `orchestration`, `knowledge`, `memory`, `tools`, `integrations`, `security`, `observability`).
 - Smoke tests with `pytest` for the health endpoint, settings and package layout.
 - Model provider abstraction (`app/core/llm/`): `LLMProvider` interface, Ollama and OpenAI (Chat Completions) adapters, model selection by `<provider>/<model>`, ordered fallback on outages, timeouts, rate limits and auth errors, per-call logging of model, latency and token counts, and provider-neutral tool calling (tool definitions, tool calls and tool results translated for both adapters). It is not exposed through an HTTP endpoint yet.
 
 ### Agent runtime (`backend/app/agents/`, `backend/app/orchestration/`)
 
 - Agent execution interface: `Agent.run(AgentTask) -> AgentResult`, and `LLMAgent`, which completes a task with one LLM call through the model router.
-- Built-in Researcher, Analyst, Developer and Creative agents. None executes code. Each can use only the tools granted to it (Phase 4, below); agents without a grant have no tools and their prompts say so.
+- Built-in Researcher, Analyst, Developer and Creative agents. None executes code itself; code runs only through the sandbox tool, when granted (Phase 5, below). Each can use only the tools granted to it (Phase 4, below); agents without a grant have no tools and their prompts say so.
 - Task planning: the Planner asks the LLM for a JSON plan (tasks, agents, dependencies), validates it (known agents, unique ids, no missing or circular dependencies, task limit) and asks once more if it is invalid.
 - Orchestration engine: single-agent execution (one named agent, no planning) and multi-agent execution of a plan, where independent tasks run concurrently up to `MAX_PARALLEL_AGENTS`, each task gets the outputs of the tasks it depends on, and each task has a time limit.
 - Execution state: runs and tasks move through checked status transitions (planning, running, reviewing, completed, failed; pending, running, succeeded, failed, skipped) with timestamps, outputs, errors and token usage, kept in an in-memory store.
 - Result verification: the Reviewer agent checks the final result against the objective and returns a structured verdict (approved, summary, issues).
 - Guardian agent: rule-based policy and security checks, with no LLM call. It blocks objectives over a length limit or matching operator-defined patterns before any model is called, and drops task outputs that contain credentials or private keys (or blocked patterns) before they are passed to other agents, stored or returned.
 - Browser agent: fetches the web pages named in its task (static HTML and plain text, no JavaScript) and extracts the requested data with the LLM. Off unless `BROWSER_ALLOWED_DOMAINS` lists domains; private and loopback addresses, other ports, non-text content, oversized pages and unchecked redirects are refused.
-- HTTP access to runs (`POST /api/v1/runs`, `GET /api/v1/runs`, `GET /api/v1/runs/{id}`): runs start in the background and are polled. **Off by default.** When enabled it requires a shared API key and caps the runs in flight; it is not user authentication (Phase 5), and every run spends LLM tokens.
+- HTTP access to runs (`POST /api/v1/runs`, `GET /api/v1/runs`, `GET /api/v1/runs/{id}`, `GET /api/v1/runs/{id}/trace`): runs start in the background and are polled. **Off by default.** When enabled it requires an API key (Phase 5, below) and caps the runs in flight, overall and per tenant; every run spends LLM tokens.
 - Tests mock the LLM, HTTP and DNS and make no network calls.
 
 ### Knowledge and memory (`backend/app/knowledge/`, `backend/app/memory/`)
@@ -271,7 +271,7 @@ flowchart TB
 - Document citations: agents cite passages as `[S1]`; each run returns the cited passages with document, page and excerpt (`run.citations`). Labels are kept consistent across all agents of a run, the Reviewer checks cited claims against the cited passages, and the Guardian also checks cited passages for credentials.
 - Conversation memory: `/api/v1/conversations`; a run started with a `conversation_id` gives the planner and agents the conversation's recent messages, and a completed run adds its objective and result (with citations).
 - Task memory: with `MEMORY_ENABLED`, runs, their tasks, outputs, citations and token usage are kept in SQLite and survive restarts; runs interrupted by a restart are marked failed.
-- Tenant-aware knowledge isolation: every document, chunk, conversation and run belongs to the tenant named in `X-Tenant-ID`, and every read, search and delete is scoped to it (Qdrant filter, checked again on results, SQLite queries). Another tenant's data answers `404`. The tenant is not yet bound to an authenticated user (Phase 5).
+- Tenant-aware knowledge isolation: every document, chunk, conversation and run belongs to the tenant named in `X-Tenant-ID`, and every read, search and delete is scoped to it (Qdrant filter, checked again on results, SQLite queries). Another tenant's data answers `404`. With `AUTH_MODE=api_keys` the tenant comes from the API key (Phase 5, below).
 - Both are **off by default** (`MEMORY_ENABLED`, `KNOWLEDGE_ENABLED`) and use the runs API key. SQLite is the persistence layer (`SQLITE_PATH`).
 - Tests mock LLMs and embeddings; an integration test runs against a real Qdrant in CI.
 
@@ -286,6 +286,17 @@ flowchart TB
 - `GET /api/v1/tools` lists tools, schemas, approval rules and which agents may call them.
 - **Off by default** (`TOOLS_ENABLED`, `SLACK_*`); needs the runs API and uses its key.
 - Tests use fake tools, mocked HTTP for connectors and the Slack Web API, a fake DNS resolver and scripted LLMs; no test calls Slack, a connector or a model.
+
+### Security and observability (`backend/app/security/`, `backend/app/observability/`)
+
+- Authentication: with `AUTH_MODE=api_keys`, every API key belongs to one tenant, which the requests made with it act for (`X-API-Key` or `Authorization: Bearer`); a header naming another tenant is refused with `403`. Keys are stored hashed, can expire and be revoked, and are managed with `python -m app.security keys create|list|revoke`. The default `shared_key` mode (one `RUNS_API_KEY`, tenant named by the caller) is refused with `ENVIRONMENT=production`.
+- Tenant isolation: runs, traces, conversations, documents, approvals and audit events are scoped to the authenticated tenant; tools can belong to a tenant (the Slack tools belong to `SLACK_TENANT_ID`) and are refused to, and hidden from, runs of other tenants; Slack approval buttons only show and decide that tenant's requests; `RUNS_MAX_ACTIVE_PER_TENANT` caps one tenant's runs in flight.
+- Secret management: every secret can be read from a file (`<NAME>_FILE`, for Docker or Kubernetes secrets); known secrets and anything that looks like a credential are redacted from logs; a tools file containing a credential is refused; the sandbox gets none of the backend's environment.
+- Execution boundaries: a time limit for a whole run (`RUN_TIMEOUT_SECONDS`) and a token budget (`RUN_MAX_TOKENS`), on top of the task and tool limits; each limit hit is logged, counted and audited.
+- Audit logging: an append-only log in SQLite (and as JSON log lines) of refused requests, runs created, limits hit, tool calls, approval decisions, document and conversation changes and API key changes, with actor, tenant, outcome and request id, readable per tenant at `GET /api/v1/audit`. Objectives, tool arguments, results and document text are not stored there.
+- Execution traces and metrics: every run records a trace (planning, tasks, each LLM call with provider, model, attempt and tokens, tool calls, document searches, review) at `GET /api/v1/runs/{id}/trace`; with `METRICS_ENABLED`, `GET /metrics` serves Prometheus metrics (requests, runs, tasks, LLM calls and tokens, tool calls, authentication failures, Guardian blocks, limits hit), protected by its own token.
+- Isolated code execution: the `sandbox.run_python` tool runs code written by an agent in a throwaway gVisor (`runsc`) container with no network, a read-only file system, no capabilities and memory, CPU, process and time limits. Agents need a grant to use it, and the host needs Docker with gVisor.
+- Tests use fake clocks, a fake Docker process, SQLite in memory and scripted LLMs; no test needs Docker or calls a model.
 
 ### Control Center (`frontend/`)
 
@@ -303,7 +314,7 @@ flowchart TB
 
 ### Not implemented yet
 
-User authentication and binding tenants to users, tenant-level tool permissions, JavaScript rendering in the Browser agent, document formats other than PDF, OCR, Graph RAG, episodic memory, database tools, vendor-specific connectors, the marketplace, third-party agent integrations, sandboxed code execution, rate limiting, the API gateway and the WebSocket interface are **planned**, not implemented. See the [Roadmap](#roadmap).
+User accounts and single sign-on, role-based access control, tenant-level tool and agent permissions, cost tracking, JavaScript rendering in the Browser agent, document formats other than PDF, OCR, Graph RAG, episodic memory, database tools, vendor-specific connectors, the marketplace, third-party agent integrations, request rate limiting, the API gateway and the WebSocket interface are **planned**, not implemented. See the [Roadmap](#roadmap).
 
 ## Tech Stack
 
@@ -482,6 +493,21 @@ curl -X POST localhost:8000/api/v1/approvals/<id>/approve "${H[@]}"             
 
 For Slack (mentions, Slack tools, approval buttons), see [`integrations/slack/README.md`](integrations/slack/README.md).
 
+### 7. Optional: per-tenant API keys, audit log and metrics
+
+For anything beyond local development, give each tenant its own key instead of the shared one: set `AUTH_MODE=api_keys` and create keys from the backend (the key is printed once):
+
+```bash
+docker compose -f infrastructure/compose/docker-compose.yml exec backend \
+  python -m app.security keys create --tenant acme --name "crm sync" --expires-in-days 90
+
+H=(-H "X-API-Key: <the key>")                                   # the tenant comes from the key
+curl "localhost:8000/api/v1/audit?limit=20" "${H[@]}"           # who did what, for this tenant
+curl localhost:8000/api/v1/runs/<id>/trace "${H[@]}"             # spans of a run
+```
+
+With `METRICS_ENABLED=true` and `METRICS_TOKEN`, Prometheus scrapes `GET /metrics` with `Authorization: Bearer <METRICS_TOKEN>`. See [`backend/README.md`](backend/README.md#security-and-observability-appsecurity-appobservability) for the code sandbox and the other settings.
+
 ## Environment Variables
 
 Used by the backend today:
@@ -549,6 +575,20 @@ Tools and integrations (Phase 4; tools need `RUNS_API_ENABLED` and use its key):
 | `SLACK_APPROVALS_CHANNEL` / `SLACK_APPROVER_IDS` | Approval requests with buttons / Slack users who may decide | none |
 | `SLACK_TIMEOUT_SECONDS` | Per-request timeout to the Slack Web API | `10` |
 
+Security and observability (Phase 5):
+
+| Variable | Purpose | Default |
+|---|---|---|
+| `AUTH_MODE` | `shared_key` (one `RUNS_API_KEY`, tenant named by the caller; refused in production) or `api_keys` (per-tenant keys) | `shared_key` |
+| `RUNS_MAX_ACTIVE_PER_TENANT` | Most runs in flight for one tenant | none |
+| `RUN_TIMEOUT_SECONDS` / `RUN_MAX_TOKENS` | Time limit / token budget of a whole run | `600` / none |
+| `TRACE_MAX_SPANS` | Most trace spans kept per run | `500` |
+| `METRICS_ENABLED` / `METRICS_TOKEN` | Serve `GET /metrics` / its bearer token, at least 32 characters | `false` / none |
+| `SANDBOX_ENABLED` | Offer the `sandbox.run_python` tool (agents still need a grant) | `true` |
+| `SANDBOX_RUNTIME` / `SANDBOX_IMAGE` | Container runtime / image of the sandbox | `runsc` / `python:3.12-slim` |
+| `SANDBOX_TIMEOUT_SECONDS` / `SANDBOX_MEMORY_MB` / `SANDBOX_CPUS` / `SANDBOX_PIDS_LIMIT` | Limits per sandbox run | `10` / `256` / `1` / `64` |
+| `<NAME>_FILE` | Read the secret `<NAME>` (`RUNS_API_KEY`, `METRICS_TOKEN`, `OPENAI_API_KEY`, `QDRANT_API_KEY`, `SLACK_BOT_TOKEN`, `SLACK_SIGNING_SECRET`, connector credentials) from this file | none |
+
 Used by the Control Center (`frontend/`):
 
 | Variable | Purpose | Default |
@@ -563,7 +603,6 @@ Planned (not read by any code yet):
 | `GOOGLE_API_KEY` | Google provider credentials | None |
 | `DATABASE_URL` | Database connection | Local development configuration |
 | `REDIS_URL` | Redis connection | `redis://localhost:6379` |
-| `SANDBOX_ENABLED` | Enable sandbox execution | `true` |
 
 **Security note:** development credentials and default database passwords must never be reused in production. Configure secrets, database access, network restrictions, and sandbox isolation according to the deployment environment.
 
@@ -618,13 +657,13 @@ KoreAI is being developed incrementally. The following capabilities are planned 
 
 ### Phase 5 — Security and Observability
 
-- [ ] Implement authentication and authorization.
-- [ ] Implement tenant isolation.
-- [ ] Add secure secret management.
-- [ ] Add execution boundaries.
-- [ ] Implement audit logging.
-- [ ] Add execution traces and metrics.
-- [ ] Introduce isolated code execution where needed.
+- [x] Implement authentication and authorization (per-tenant API keys; no roles yet).
+- [x] Implement tenant isolation.
+- [x] Add secure secret management (secret files, log redaction).
+- [x] Add execution boundaries (run time limit and token budget, per-tenant run cap).
+- [x] Implement audit logging.
+- [x] Add execution traces and metrics.
+- [x] Introduce isolated code execution where needed (gVisor sandbox tool).
 - [ ] Role-based access control (RBAC).
 - [ ] Tenant-level tool and agent permissions.
 - [ ] Token consumption and cost tracking.
@@ -652,9 +691,9 @@ The current repository organization:
 
 ```text
 KoreAI/
-├── backend/            # FastAPI backend (LLM layer, agent runtime, knowledge, memory, tools; see backend/README.md)
-│   ├── app/            # api, core, agents, orchestration, knowledge, memory, tools, integrations, observability + security placeholder
-│   ├── tests/          # pytest (LLMs, embeddings, HTTP and Slack mocked; one Qdrant integration test)
+├── backend/            # FastAPI backend (LLM layer, agent runtime, knowledge, memory, tools, security; see backend/README.md)
+│   ├── app/            # api, core, agents, orchestration, knowledge, memory, tools, integrations, security, observability
+│   ├── tests/          # pytest (LLMs, embeddings, HTTP, Slack and Docker mocked; one Qdrant integration test)
 │   ├── tools.example.json  # example tools file (connectors, permissions)
 │   └── pyproject.toml
 ├── frontend/           # Control Center (Next.js); /dashboard keeps the earlier prototype
@@ -731,8 +770,8 @@ KoreAI is currently in pre-alpha development. The target architecture described 
 
 | Prototype | State | Plan |
 |---|---|---|
-| `prototypes/kore-ai/proxy/` (FastAPI) | Runs; health endpoint and request logging superseded by `backend/`. | Tenant header check to be revisited with authentication (Phase 5). |
-| `prototypes/kore-ai/kore-ai/security/*.py` | Tenant registry and Guardian policy validator, self-contained. | Candidates for `backend/app/security/` in Phase 5. |
+| `prototypes/kore-ai/proxy/` (FastAPI) | Runs; health endpoint and request logging superseded by `backend/`. | Tenant header check superseded by the backend's authentication (Phase 5); kept for reference only. |
+| `prototypes/kore-ai/kore-ai/security/*.py` | Tenant registry and Guardian policy validator, self-contained. | Not migrated: `backend/app/security/` was built from the spec in Phase 5; kept for reference only. |
 | `prototypes/kore-ai/kore-ai/kore-ai/parser/` | `.kore` route-policy lexer/parser; `lexer.py` has indentation errors and does not import. | Not in the KoreAI.txt roadmap; kept for reference only. |
 | `prototypes/kore-ai/kore-ai/engine.py`, `interface/` | Import modules that do not exist (`kore_ai.*`, `engine.*`). | Not runnable; kept for reference only. |
 | `prototypes/kore-ai/**/*.go` | Go proxy, cache, circuit breaker, security middleware. | Input for the optional Go gateway evaluation (Phase 6). |

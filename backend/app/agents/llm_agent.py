@@ -104,15 +104,15 @@ class LLMAgent(Agent):
             raise AgentError(self.name, f"LLM call failed: {exc}", usage=spent) from exc
 
     async def _converse(self, task: AgentTask, request: ChatRequest) -> tuple[ChatResponse, Usage]:
-        if self.toolbox is None:
+        toolbox = self.toolbox
+        definitions = toolbox.definitions(task.tenant_id) if toolbox is not None else []
+        if toolbox is None or not definitions:
             response = await self._chat(request, Usage())
             return response, response.usage
 
-        toolbox = self.toolbox
         context = ToolContext(
             agent=self.name, run_id=task.run_id, task_id=task.task_id, tenant_id=task.tenant_id
         )
-        definitions = toolbox.definitions()
         messages = list(request.messages)
         usage = Usage()
         attempts = 0

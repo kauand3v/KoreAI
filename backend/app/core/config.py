@@ -4,13 +4,42 @@ Only settings that the current code uses live here. Other modules (for example
 the model provider abstraction) may define their own settings classes.
 """
 
+import os
 from functools import lru_cache
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import Field, SecretStr, field_validator, model_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic.fields import FieldInfo
+from pydantic_settings import (
+    BaseSettings,
+    PydanticBaseSettingsSource,
+    SettingsConfigDict,
+)
 
 from app import __version__
+from app.security.secrets import FILE_SUFFIX, SecretError, read_secret_file, remember
+
+#: Settings fields that are secrets: each can also be read from ``<NAME>_FILE``.
+SECRET_FIELDS = ("runs_api_key", "metrics_token")
+
+
+class _SecretFilesSource(PydanticBaseSettingsSource):
+    """``RUNS_API_KEY_FILE`` and ``METRICS_TOKEN_FILE``: secrets read from files."""
+
+    def get_field_value(self, field: FieldInfo, field_name: str) -> tuple[Any, str, bool]:
+        return None, field_name, False
+
+    def __call__(self) -> dict[str, Any]:
+        values: dict[str, Any] = {}
+        for field in SECRET_FIELDS:
+            name = field.upper()
+            path = os.environ.get(name + FILE_SUFFIX, "").strip()
+            if not path:
+                continue
+            if os.environ.get(name, "").strip():
+                raise SecretError(f"set {name} or {name}{FILE_SUFFIX}, not both")
+            values[field] = read_secret_file(path, name=name)
+        return values
 
 
 class Settings(BaseSettings):
@@ -24,28 +53,66 @@ class Settings(BaseSettings):
     environment: Literal["development", "test", "production"] = "development"
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
 
-    # HTTP access to the agent runtime (/api/v1/runs). Off by default: every
-    # request spends LLM tokens, and there is no user authentication before
-    # Phase 5. When on, a shared API key is required on every request.
+    # HTTP access to the agent runtime (/api/v1/runs) and the APIs built on it.
+    # Off by default: every run spends LLM tokens.
     runs_api_enabled: bool = False
-    runs_api_key: SecretStr | None = None
     runs_api_max_active: int = Field(default=10, ge=1)
+    # Execution boundary per tenant: runs one tenant may have in flight
+    # (empty: only RUNS_API_MAX_ACTIVE applies).
+    runs_max_active_per_tenant: int | None = Field(default=None, ge=1)
 
-    # Phase 3. Both build on the runs API and use its key.
+    # Phase 5. AUTH_MODE: "api_keys" (one key per user or service, bound to a
+    # tenant; see app.security) or "shared_key" (one RUNS_API_KEY, tenant named
+    # by the caller; refused in production). RUNS_API_KEY can also be read from
+    # RUNS_API_KEY_FILE.
+    auth_mode: Literal["shared_key", "api_keys"] = "shared_key"
+    runs_api_key: SecretStr | None = None
+
+    # Phase 5. GET /metrics in the Prometheus format, behind METRICS_TOKEN
+    # (Authorization: Bearer; at least 32 characters; or METRICS_TOKEN_FILE).
+    metrics_enabled: bool = False
+    metrics_token: SecretStr | None = None
+
+    # Phase 3. Both build on the runs API and use its authentication.
     # MEMORY_ENABLED: conversations (/api/v1/conversations) and task memory
     # (runs kept in SQLite). KNOWLEDGE_ENABLED: documents and search
     # (/api/v1/knowledge) and document retrieval for the Researcher; needs
     # Qdrant and an embedding model (see app.knowledge.config).
     memory_enabled: bool = False
     knowledge_enabled: bool = False
-    # SQLite file for the document registry, conversations and runs.
+    # SQLite file for API keys, the audit log, documents, conversations, runs
+    # and approvals.
     sqlite_path: str = "data/koreai.db"
 
     # Phase 4. TOOLS_ENABLED: agents may call the tools granted to them in the
     # tools file (app.tools.config), approval requests are kept in SQLite and
-    # decided through /api/v1/approvals (same API key) or Slack. Builds on the
-    # runs API.
+    # decided through /api/v1/approvals or Slack. Builds on the runs API.
     tools_enabled: bool = False
+
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        # The file source comes before the environment: compose passes unset
+        # variables as empty strings, which must not hide <NAME>_FILE (both
+        # set to a value is refused by the source).
+        return (
+            init_settings,
+            _SecretFilesSource(settings_cls),
+            env_settings,
+            dotenv_settings,
+            file_secret_settings,
+        )
+
+    @field_validator("runs_max_active_per_tenant", mode="before")
+    @classmethod
+    def _blank_is_unset(cls, value: object) -> object:
+        return None if isinstance(value, str) and not value.strip() else value
 
     @field_validator("log_level", mode="before")
     @classmethod
@@ -53,12 +120,26 @@ class Settings(BaseSettings):
         return value.upper() if isinstance(value, str) else value
 
     @model_validator(mode="after")
-    def _runs_api_needs_key(self) -> "Settings":
-        if self.runs_api_enabled:
+    def _check(self) -> "Settings":
+        for secret in (self.runs_api_key, self.metrics_token):
+            remember(secret.get_secret_value() if secret else None)
+        if self.runs_api_enabled and self.auth_mode == "shared_key":
             key = self.runs_api_key.get_secret_value() if self.runs_api_key else ""
             if len(key) < 32:
                 raise ValueError(
-                    "RUNS_API_ENABLED requires RUNS_API_KEY with at least 32 characters"
+                    "RUNS_API_ENABLED with AUTH_MODE=shared_key requires RUNS_API_KEY with at "
+                    "least 32 characters"
+                )
+            if self.environment == "production":
+                raise ValueError(
+                    "AUTH_MODE=shared_key lets any key holder act for any tenant and is not "
+                    "allowed with ENVIRONMENT=production: use AUTH_MODE=api_keys"
+                )
+        if self.metrics_enabled:
+            token = self.metrics_token.get_secret_value() if self.metrics_token else ""
+            if len(token) < 32:
+                raise ValueError(
+                    "METRICS_ENABLED requires METRICS_TOKEN with at least 32 characters"
                 )
         for flag, enabled in (
             ("MEMORY_ENABLED", self.memory_enabled),
@@ -66,7 +147,9 @@ class Settings(BaseSettings):
             ("TOOLS_ENABLED", self.tools_enabled),
         ):
             if enabled and not self.runs_api_enabled:
-                raise ValueError(f"{flag} requires RUNS_API_ENABLED (it uses the same API key)")
+                raise ValueError(
+                    f"{flag} requires RUNS_API_ENABLED (it uses the same authentication)"
+                )
         return self
 
 

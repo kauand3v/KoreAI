@@ -71,6 +71,9 @@ class Tool(ABC):
     description: str
     input_schema: dict[str, Any]
     access: ToolAccess
+    #: Tenant whose data the tool reaches (e.g. Slack with ``SLACK_TENANT_ID``).
+    #: When set, only runs of that tenant may call it; ``None``: any tenant.
+    tenant_id: str | None = None
 
     @property
     def connector(self) -> str:

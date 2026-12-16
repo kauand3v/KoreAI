@@ -25,6 +25,7 @@ from collections.abc import Mapping
 from pydantic import BaseModel, Field, SecretStr, field_validator, model_validator
 
 from app.core.tenancy import validate_tenant_id
+from app.security.secrets import read_secret
 
 _CHANNEL_ID = re.compile(r"^[CGD][A-Z0-9]{2,30}$")
 _USER_ID = re.compile(r"^[UW][A-Z0-9]{2,30}$")
@@ -132,6 +133,10 @@ class SlackSettings(BaseModel):
         for field, key in (
             ("bot_token", "SLACK_BOT_TOKEN"),
             ("signing_secret", "SLACK_SIGNING_SECRET"),
+        ):
+            if secret := read_secret(key, env):
+                values[field] = secret
+        for field, key in (
             ("events_enabled", "SLACK_EVENTS_ENABLED"),
             ("tenant_id", "SLACK_TENANT_ID"),
             ("approvals_channel", "SLACK_APPROVALS_CHANNEL"),

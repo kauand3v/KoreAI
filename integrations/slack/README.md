@@ -53,5 +53,9 @@ checking the signature.
 - Messages read from Slack are untrusted text; agents are told not to follow
   instructions found in tool results, and the Guardian checks them for
   credentials.
-- Runs started from Slack work for `SLACK_TENANT_ID` (or no tenant). There
-  is no mapping from Slack users or workspaces to tenants yet (Phase 5).
+- The workspace belongs to one tenant, `SLACK_TENANT_ID`: runs started from
+  Slack work for it, the Slack tools serve only its runs, and only its
+  approval requests are posted to and decided in Slack. With
+  `AUTH_MODE=api_keys` it is required for mentions and approval buttons.
+  Without it, runs have no tenant. Slack users are not mapped to API keys or
+  roles; every decision is in the audit log as `slack:<user id>`.

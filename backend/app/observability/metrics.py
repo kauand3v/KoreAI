@@ -1,0 +1,160 @@
+"""Metrics in the Prometheus text format, served at ``GET /metrics``.
+
+What is measured (all names start with ``koreai_``):
+
+- HTTP: requests by method, route template and status, and their duration.
+- Runs: finished runs by status, their duration and token usage, runs in
+  flight; tasks by agent and status, and their duration.
+- Models: LLM calls by provider, model and outcome (``ok``, ``error``),
+  their latency, and prompt and completion tokens.
+- Tools: calls by tool and status, and their duration.
+- Security: failed authentications by reason, Guardian blocks by target,
+  and runs stopped by an execution limit.
+
+Labels are bounded sets (route templates, agent, model and tool names from
+configuration, fixed statuses); tenant ids, run ids and user names are never
+labels. Each :class:`Metrics` has its own registry, so app instances (and
+tests) do not share counters.
+"""
+
+from __future__ import annotations
+
+from prometheus_client import CollectorRegistry, Counter, Gauge, Histogram, generate_latest
+from prometheus_client.exposition import CONTENT_TYPE_LATEST
+
+CONTENT_TYPE = CONTENT_TYPE_LATEST
+
+_FAST = (0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10)
+_SLOW = (0.1, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300, 600)
+
+
+class Metrics:
+    def __init__(self) -> None:
+        self.registry = CollectorRegistry()
+        r = self.registry
+        self.http_requests = Counter(
+            "koreai_http_requests",
+            "HTTP requests handled.",
+            ["method", "route", "status"],
+            registry=r,
+        )
+        self.http_duration = Histogram(
+            "koreai_http_request_duration_seconds",
+            "Time to answer an HTTP request.",
+            ["method", "route"],
+            buckets=_FAST,
+            registry=r,
+        )
+        self.runs = Counter("koreai_runs", "Finished runs.", ["status"], registry=r)
+        self.runs_active = Gauge("koreai_runs_active", "Runs being executed.", registry=r)
+        self.run_duration = Histogram(
+            "koreai_run_duration_seconds",
+            "Time from the start of a run to its end.",
+            buckets=_SLOW,
+            registry=r,
+        )
+        self.run_tokens = Counter("koreai_run_tokens", "Tokens used by runs.", ["type"], registry=r)
+        self.tasks = Counter("koreai_tasks", "Finished tasks.", ["agent", "status"], registry=r)
+        self.task_duration = Histogram(
+            "koreai_task_duration_seconds",
+            "Time an agent spent on a task.",
+            ["agent"],
+            buckets=_SLOW,
+            registry=r,
+        )
+        self.llm_calls = Counter(
+            "koreai_llm_calls", "LLM calls.", ["provider", "model", "outcome"], registry=r
+        )
+        self.llm_duration = Histogram(
+            "koreai_llm_call_duration_seconds",
+            "Latency of LLM calls.",
+            ["provider", "model"],
+            buckets=_SLOW,
+            registry=r,
+        )
+        self.llm_tokens = Counter(
+            "koreai_llm_tokens",
+            "Tokens reported by model providers.",
+            ["provider", "model", "type"],
+            registry=r,
+        )
+        self.tool_calls = Counter(
+            "koreai_tool_calls", "Tool calls.", ["tool", "status"], registry=r
+        )
+        self.tool_duration = Histogram(
+            "koreai_tool_call_duration_seconds",
+            "Time to check and run a tool call.",
+            ["tool"],
+            buckets=_FAST,
+            registry=r,
+        )
+        self.auth_failures = Counter(
+            "koreai_auth_failures", "Rejected authentications.", ["reason"], registry=r
+        )
+        self.guardian_blocks = Counter(
+            "koreai_guardian_blocks",
+            "Guardian findings that blocked something.",
+            ["target"],
+            registry=r,
+        )
+        self.limits_hit = Counter(
+            "koreai_execution_limits_hit",
+            "Runs or requests stopped by an execution limit.",
+            ["limit"],
+            registry=r,
+        )
+
+    def render(self) -> bytes:
+        return generate_latest(self.registry)
+
+    # Hooks called by the components that are given a Metrics instance.
+
+    def http_request(self, method: str, route: str, status: int, seconds: float) -> None:
+        self.http_requests.labels(method, route, str(status)).inc()
+        self.http_duration.labels(method, route).observe(seconds)
+
+    def llm_call(
+        self,
+        provider: str,
+        model: str,
+        *,
+        ok: bool,
+        seconds: float,
+        prompt_tokens: int = 0,
+        completion_tokens: int = 0,
+    ) -> None:
+        self.llm_calls.labels(provider, model, "ok" if ok else "error").inc()
+        self.llm_duration.labels(provider, model).observe(seconds)
+        if prompt_tokens:
+            self.llm_tokens.labels(provider, model, "prompt").inc(prompt_tokens)
+        if completion_tokens:
+            self.llm_tokens.labels(provider, model, "completion").inc(completion_tokens)
+
+    def tool_call(self, tool: str, status: str, seconds: float) -> None:
+        self.tool_calls.labels(tool, status).inc()
+        self.tool_duration.labels(tool).observe(seconds)
+
+    def task_finished(self, agent: str, status: str, seconds: float | None) -> None:
+        self.tasks.labels(agent, status).inc()
+        if seconds is not None:
+            self.task_duration.labels(agent).observe(seconds)
+
+    def run_finished(
+        self, status: str, seconds: float | None, prompt_tokens: int, completion_tokens: int
+    ) -> None:
+        self.runs.labels(status).inc()
+        if seconds is not None:
+            self.run_duration.observe(seconds)
+        if prompt_tokens:
+            self.run_tokens.labels("prompt").inc(prompt_tokens)
+        if completion_tokens:
+            self.run_tokens.labels("completion").inc(completion_tokens)
+
+    def auth_failure(self, reason: str) -> None:
+        self.auth_failures.labels(reason).inc()
+
+    def guardian_block(self, target: str) -> None:
+        self.guardian_blocks.labels(target).inc()
+
+    def limit_hit(self, limit: str) -> None:
+        self.limits_hit.labels(limit).inc()

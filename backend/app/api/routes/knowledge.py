@@ -1,8 +1,9 @@
 """Knowledge over HTTP: upload, list and delete documents, and search them.
 
-Mounted when ``KNOWLEDGE_ENABLED=true``. Every request needs the API key
-(``X-API-Key``) and a tenant (``X-Tenant-ID``); a document of another tenant
-answers ``404``, exactly like one that does not exist.
+Mounted when ``KNOWLEDGE_ENABLED=true``. Every request is authenticated and
+acts for its tenant (the key's tenant, or ``X-Tenant-ID`` with the shared
+key); a document of another tenant answers ``404``, exactly like one that
+does not exist. Uploads and deletions are audited.
 
 Upload a PDF as the raw request body (no multipart), so its size is checked
 while it is read::
@@ -22,7 +23,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from pydantic import BaseModel, Field
 
-from app.api.deps import TenantId, get_knowledge, require_api_key
+from app.api.deps import CurrentPrincipal, TenantId, authenticate, get_audit, get_knowledge
 from app.knowledge import (
     DocumentBusyError,
     DocumentRecord,
@@ -34,9 +35,10 @@ from app.knowledge import (
     VectorStoreError,
 )
 from app.knowledge.service import PDF_CONTENT_TYPE
+from app.security import AuditLog
 
 router = APIRouter(
-    prefix="/api/v1/knowledge", tags=["knowledge"], dependencies=[Depends(require_api_key)]
+    prefix="/api/v1/knowledge", tags=["knowledge"], dependencies=[Depends(authenticate)]
 )
 
 
@@ -78,9 +80,11 @@ async def _read_body(request: Request, limit: int) -> bytes:
 )
 async def upload_document(
     request: Request,
+    principal: CurrentPrincipal,
     tenant_id: TenantId,
     filename: str = Query(min_length=1, max_length=255, description="Original file name."),
     knowledge: KnowledgeService = Depends(get_knowledge),  # noqa: B008
+    audit: AuditLog = Depends(get_audit),  # noqa: B008
 ) -> DocumentRecord:
     content_type = request.headers.get("content-type", "").split(";")[0].strip().lower()
     if content_type != PDF_CONTENT_TYPE:
@@ -90,11 +94,20 @@ async def upload_document(
         )
     data = await _read_body(request, knowledge.settings.max_upload_bytes)
     try:
-        return knowledge.submit(tenant_id, filename, data, content_type)
+        record = knowledge.submit(tenant_id, filename, data, content_type)
     except TooManyIngestionsError as exc:
         raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, str(exc)) from exc
     except DocumentRejectedError as exc:
         raise HTTPException(422, str(exc)) from exc
+    audit.record(
+        "document.uploaded",
+        actor=principal.id,
+        tenant_id=tenant_id,
+        target_type="document",
+        target_id=record.id,
+        details={"bytes": len(data)},
+    )
+    return record
 
 
 @router.get("/documents", response_model=list[DocumentRecord])
@@ -121,8 +134,10 @@ async def get_document(
 @router.delete("/documents/{document_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_document(
     document_id: str,
+    principal: CurrentPrincipal,
     tenant_id: TenantId,
     knowledge: KnowledgeService = Depends(get_knowledge),  # noqa: B008
+    audit: AuditLog = Depends(get_audit),  # noqa: B008
 ) -> Response:
     try:
         deleted = await knowledge.delete_document(tenant_id, document_id)
@@ -134,6 +149,13 @@ async def delete_document(
         ) from exc
     if not deleted:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "document not found")
+    audit.record(
+        "document.deleted",
+        actor=principal.id,
+        tenant_id=tenant_id,
+        target_type="document",
+        target_id=document_id,
+    )
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 

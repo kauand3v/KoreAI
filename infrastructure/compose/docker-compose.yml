@@ -1,4 +1,4 @@
-# KoreAI — local development stack (Phases 1-4).
+# KoreAI — local development stack (Phases 1-5).
 #
 # Usage, from the repository root:
 #   cp infrastructure/compose/.env.example infrastructure/compose/.env   # optional
@@ -43,13 +43,28 @@ services:
       GUARDIAN_BLOCKED_PATTERNS: ${GUARDIAN_BLOCKED_PATTERNS:-}
       GUARDIAN_DETECT_SECRETS: ${GUARDIAN_DETECT_SECRETS:-}
       BROWSER_ALLOWED_DOMAINS: ${BROWSER_ALLOWED_DOMAINS:-}
-      # HTTP access to runs (/api/v1/runs). Off unless enabled with a key of
-      # at least 32 characters.
+      # HTTP access to runs (/api/v1/runs). Off unless enabled. With
+      # AUTH_MODE=shared_key it needs RUNS_API_KEY (at least 32 characters);
+      # with AUTH_MODE=api_keys, per-tenant keys created with
+      #   docker compose ... exec backend python -m app.security keys create --tenant <t> --name <n>
       RUNS_API_ENABLED: ${RUNS_API_ENABLED:-false}
+      AUTH_MODE: ${AUTH_MODE:-shared_key}
       RUNS_API_KEY: ${RUNS_API_KEY:-}
       RUNS_API_MAX_ACTIVE: ${RUNS_API_MAX_ACTIVE:-10}
-      # Knowledge and memory (Phase 3). Both need RUNS_API_ENABLED and use its key.
-      # SQLite (documents registry, conversations, runs) lives in the backend_data volume.
+      # Execution boundaries and observability (Phase 5). Empty values use the
+      # backend defaults (no per-tenant cap, 600 s per run, no token budget).
+      RUNS_MAX_ACTIVE_PER_TENANT: ${RUNS_MAX_ACTIVE_PER_TENANT:-}
+      RUN_TIMEOUT_SECONDS: ${RUN_TIMEOUT_SECONDS:-}
+      RUN_MAX_TOKENS: ${RUN_MAX_TOKENS:-}
+      TRACE_MAX_SPANS: ${TRACE_MAX_SPANS:-}
+      METRICS_ENABLED: ${METRICS_ENABLED:-false}
+      METRICS_TOKEN: ${METRICS_TOKEN:-}
+      # The code sandbox runs `docker run --runtime runsc`; this container has no
+      # Docker, so it is off here (see backend/README.md to run it on a host).
+      SANDBOX_ENABLED: ${SANDBOX_ENABLED:-false}
+      # Knowledge and memory (Phase 3). Both need RUNS_API_ENABLED and use its
+      # authentication. SQLite (API keys, audit log, documents registry,
+      # conversations, runs, approvals) lives in the backend_data volume.
       MEMORY_ENABLED: ${MEMORY_ENABLED:-false}
       KNOWLEDGE_ENABLED: ${KNOWLEDGE_ENABLED:-false}
       SQLITE_PATH: /data/koreai.db

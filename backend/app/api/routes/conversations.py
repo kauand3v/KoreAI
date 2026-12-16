@@ -1,22 +1,25 @@
 """Conversation memory over HTTP.
 
-Mounted when ``MEMORY_ENABLED=true``. Every request needs the API key and a
-tenant (``X-Tenant-ID``). Create a conversation, then start runs with its
-``conversation_id`` (``POST /api/v1/runs``): each run receives the recent
-messages, and each completed run adds its objective and result.
+Mounted when ``MEMORY_ENABLED=true``. Every request is authenticated and
+acts for its tenant (the key's tenant, or ``X-Tenant-ID`` with the shared
+key). Create a conversation, then start runs with its ``conversation_id``
+(``POST /api/v1/runs``): each run receives the recent messages, and each
+completed run adds its objective and result. Creating and deleting a
+conversation are audited.
 """
 
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 
-from app.api.deps import TenantId, get_conversations, require_api_key
+from app.api.deps import CurrentPrincipal, TenantId, authenticate, get_audit, get_conversations
 from app.memory import Conversation, ConversationMessage, ConversationStore
+from app.security import AuditLog
 
 router = APIRouter(
     prefix="/api/v1/conversations",
     tags=["conversations"],
-    dependencies=[Depends(require_api_key)],
+    dependencies=[Depends(authenticate)],
 )
 
 
@@ -26,10 +29,20 @@ class ConversationDetail(Conversation):
 
 @router.post("", status_code=status.HTTP_201_CREATED, response_model=Conversation)
 async def create_conversation(
+    principal: CurrentPrincipal,
     tenant_id: TenantId,
     store: ConversationStore = Depends(get_conversations),  # noqa: B008
+    audit: AuditLog = Depends(get_audit),  # noqa: B008
 ) -> Conversation:
-    return store.create(tenant_id)
+    conversation = store.create(tenant_id)
+    audit.record(
+        "conversation.created",
+        actor=principal.id,
+        tenant_id=tenant_id,
+        target_type="conversation",
+        target_id=conversation.id,
+    )
+    return conversation
 
 
 @router.get("", response_model=list[Conversation])
@@ -58,9 +71,18 @@ async def get_conversation(
 @router.delete("/{conversation_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_conversation(
     conversation_id: str,
+    principal: CurrentPrincipal,
     tenant_id: TenantId,
     store: ConversationStore = Depends(get_conversations),  # noqa: B008
+    audit: AuditLog = Depends(get_audit),  # noqa: B008
 ) -> Response:
     if not store.delete(tenant_id, conversation_id):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "conversation not found")
+    audit.record(
+        "conversation.deleted",
+        actor=principal.id,
+        tenant_id=tenant_id,
+        target_type="conversation",
+        target_id=conversation_id,
+    )
     return Response(status_code=status.HTTP_204_NO_CONTENT)
