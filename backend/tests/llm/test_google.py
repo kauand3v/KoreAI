@@ -286,6 +286,39 @@ def test_call_ids_from_another_provider_are_not_sent_to_gemini():
     assert contents[4]["parts"][0]["functionResponse"]["id"] == "g-9"
 
 
+def test_a_foreign_id_equal_to_a_gemini_id_from_another_turn_is_not_sent():
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["body"] = json_body(request)
+        return httpx.Response(200, json=answer([{"text": "ok"}]))
+
+    request = ChatRequest(
+        messages=[
+            Message(role="user", content="go"),
+            Message(
+                role="assistant",
+                content="",
+                tool_calls=[ToolCall(id="dup", name="a", arguments={}, issued_by="openai")],
+            ),
+            Message(role="tool", content="1", tool_call_id="dup", name="a"),
+            Message(
+                role="assistant",
+                content="",
+                tool_calls=[ToolCall(id="dup", name="b", arguments={}, issued_by="google")],
+            ),
+            Message(role="tool", content="2", tool_call_id="dup", name="b"),
+        ]
+    )
+    asyncio.run(provider(handler).chat(request, "m"))
+
+    contents = seen["body"]["contents"]
+    assert "id" not in contents[1]["parts"][0]["functionCall"]
+    assert "id" not in contents[2]["parts"][0]["functionResponse"]
+    assert contents[3]["parts"][0]["functionCall"]["id"] == "dup"
+    assert contents[4]["parts"][0]["functionResponse"]["id"] == "dup"
+
+
 def test_calls_made_by_another_model_get_the_documented_placeholder():
     seen = {}
 
@@ -470,9 +503,31 @@ def test_malformed_gemini_metadata_falls_back_to_the_next_model(payload):
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json=payload)
 
+    with pytest.raises(ProviderResponseError) as caught:
+        asyncio.run(provider(handler).chat(ask(), "m"))
+    # Billed (9 prompt, 4 answer and 2 thinking tokens) although unusable.
+    assert caught.value.usage.total_tokens == 15
+
     backup = FakeProvider("openai")
     router = ModelRouter(
         ProviderRegistry([provider(handler), backup]), "google/m", ["openai/backup"]
     )
     response = asyncio.run(router.chat(ask()))
     assert response.content == "openai:backup"
+    assert response.usage.total_tokens == 15  # the backup's own usage is 0
+
+
+def test_a_refusal_stays_final_whatever_the_model_name():
+    # The model name is checked after the refusal: an empty safety refusal
+    # with a malformed modelVersion is still a refusal, not retried elsewhere.
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=answer([], finish="SAFETY", modelVersion=7))
+
+    backup = FakeProvider("openai")
+    router = ModelRouter(
+        ProviderRegistry([provider(handler), backup]), "google/m", ["openai/backup"]
+    )
+    with pytest.raises(InvalidRequestError, match="SAFETY") as caught:
+        asyncio.run(router.chat(ask()))
+    assert caught.value.usage.total_tokens == 15
+    assert backup.calls == []
