@@ -464,12 +464,9 @@ KoreAI/
 │   ├── tests/          # pytest smoke tests
 │   └── pyproject.toml
 ├── frontend/           # Next.js prototype (dashboard, charts, policy form)
-├── kore-ai/            # Experimental prototypes (not wired into the backend)
-│   ├── proxy/          # Minimal FastAPI proxy with tenant header check
-│   ├── kore-ai/        # .kore policy parser, Go proxy, Guardian security modules
-│   ├── openclaw/       # Stubbed external bridge
-│   └── core/types/     # Go gateway types
-├── docker/             # Prototype Docker/Redis files
+├── prototypes/         # Experimental prototypes, not wired into the backend
+│   ├── kore-ai/        # proxy, .kore policy parser, Go proxy, Guardian security modules
+│   └── docker/         # early Docker/Redis files
 ├── .gitignore
 └── README.md
 ```
@@ -528,19 +525,19 @@ The internal structure may evolve as the project develops.
 
 KoreAI is currently in pre-alpha development. The target architecture described in this document is not yet fully implemented or integrated.
 
-**Consolidated so far:** the `backend/` package is the foundation that new Python code builds on. From the prototypes, the request timing middleware of `kore-ai/proxy` was migrated to `backend/app/observability/`.
+**Consolidated so far:** the `backend/` package is the foundation that new Python code builds on. From the prototypes, the request timing middleware of the `kore-ai/proxy` prototype was migrated to `backend/app/observability/`.
 
-**Prototypes still in the repository (`kore-ai/`, `docker/`, parts of `frontend/`):** they are kept for reference and are not imported by the backend. Their state as of this consolidation:
+**Prototypes (`prototypes/`):** the earlier `prototypes/kore-ai/` and `docker/` folders were moved there unchanged. They are kept for reference and are not imported by the backend. Their state as of this consolidation:
 
 | Prototype | State | Plan |
 |---|---|---|
-| `kore-ai/proxy/` (FastAPI) | Runs; health endpoint and request logging superseded by `backend/`. | Tenant header check to be revisited with authentication (Phase 5). |
-| `kore-ai/kore-ai/security/*.py` | Tenant registry and Guardian policy validator, self-contained. | Candidates for `backend/app/security/` in Phase 5. |
-| `kore-ai/kore-ai/kore-ai/parser/` | `.kore` route-policy lexer/parser; `lexer.py` has indentation errors and does not import. | Not in the KoreAI.txt roadmap; kept for reference only. |
-| `kore-ai/kore-ai/engine.py`, `interface/` | Import modules that do not exist (`kore_ai.*`, `engine.*`). | Not runnable; kept for reference only. |
-| `kore-ai/**/*.go` | Go proxy, cache, circuit breaker, security middleware. | Input for the optional Go gateway evaluation (Phase 6). |
-| `kore-ai/tests/test.py` | Imports a missing `engine` package; does not run. | Superseded by `backend/tests/`. |
-| `docker/` | `redis.conf` contains Compose YAML; `grafana-dashboard.json` is an editor error dump. | To be replaced by `infrastructure/`. |
+| `prototypes/kore-ai/proxy/` (FastAPI) | Runs; health endpoint and request logging superseded by `backend/`. | Tenant header check to be revisited with authentication (Phase 5). |
+| `prototypes/kore-ai/kore-ai/security/*.py` | Tenant registry and Guardian policy validator, self-contained. | Candidates for `backend/app/security/` in Phase 5. |
+| `prototypes/kore-ai/kore-ai/kore-ai/parser/` | `.kore` route-policy lexer/parser; `lexer.py` has indentation errors and does not import. | Not in the KoreAI.txt roadmap; kept for reference only. |
+| `prototypes/kore-ai/kore-ai/engine.py`, `interface/` | Import modules that do not exist (`kore_ai.*`, `engine.*`). | Not runnable; kept for reference only. |
+| `prototypes/kore-ai/**/*.go` | Go proxy, cache, circuit breaker, security middleware. | Input for the optional Go gateway evaluation (Phase 6). |
+| `prototypes/kore-ai/tests/test.py` | Imports a missing `engine` package; does not run. | Superseded by `backend/tests/`. |
+| `prototypes/docker/` | `redis.conf` contains Compose YAML; `grafana-dashboard.json` is an editor error dump. | To be replaced by `infrastructure/`. |
 
 The immediate engineering priority is to consolidate the existing codebase, establish a reliable core, and deliver a working end-to-end agent workflow. Features described as planned or targeted must not be interpreted as production-ready functionality.
 

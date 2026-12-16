@@ -1,6 +1,6 @@
 """HTTP request timing middleware.
 
-Migrated from the prototype ``kore-ai/proxy/middleware.py``: it used ``print``;
+Migrated from the prototype ``prototypes/kore-ai/proxy/middleware.py``: it used ``print``;
 this version uses the logging module and exposes the duration as a header so
 clients and tests can observe it.
 """
