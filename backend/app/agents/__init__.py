@@ -1,4 +1,39 @@
-"""Specialized AI agents (Planner, Researcher, Analyst, Developer, Creative, Reviewer).
+"""Specialized AI agents (Phase 2 — Agent Runtime).
 
-Planned for Phase 2 (Agent Runtime). Not implemented yet.
+- :class:`Agent`: the execution interface (``run(AgentTask) -> AgentResult``).
+- :class:`LLMAgent`: an agent that completes its task with one LLM call.
+- Built-in specialists (:func:`build_specialists`): researcher, analyst,
+  developer, creative.
+- :class:`ReviewerAgent`: validates a result against the objective.
+- :class:`AgentRegistry`: the agents the orchestrator may dispatch to.
+
+The Planner is part of :mod:`app.orchestration`.
 """
+
+from .base import Agent, AgentError, AgentResult, AgentTask, ChatClient, TaskInput
+from .llm_agent import LLMAgent, render_task
+from .registry import AgentRegistry, UnknownAgentError
+from .reviewer import Review, ReviewerAgent, ReviewVerdict
+from .specialists import SPECIALISTS, AgentSpec, build_specialists
+from .structured import StructuredOutputError, parse_json_object
+
+__all__ = [
+    "SPECIALISTS",
+    "Agent",
+    "AgentError",
+    "AgentRegistry",
+    "AgentResult",
+    "AgentSpec",
+    "AgentTask",
+    "ChatClient",
+    "LLMAgent",
+    "Review",
+    "ReviewVerdict",
+    "ReviewerAgent",
+    "StructuredOutputError",
+    "TaskInput",
+    "UnknownAgentError",
+    "build_specialists",
+    "parse_json_object",
+    "render_task",
+]
