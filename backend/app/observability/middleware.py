@@ -35,7 +35,7 @@ class RequestTimingMiddleware(BaseHTTPMiddleware):
         logger.info(
             "%s %s -> %d (%.2f ms)",
             request.method,
-            sanitize_for_log(request.url.path),
+            sanitize_for_log(request.scope["path"]),
             response.status_code,
             elapsed_ms,
         )
