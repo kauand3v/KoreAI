@@ -302,6 +302,18 @@ flowchart TB
 - Isolated code execution: the `sandbox.run_python` tool runs code written by an agent in a throwaway gVisor (`runsc`) container with no network, a read-only file system, no capabilities and memory, CPU, process and time limits. Agents need a grant to use it, and the host needs Docker with gVisor.
 - Tests use fake clocks, a fake Docker process, SQLite in memory and scripted LLMs; no test needs Docker or calls a model. End-to-end tests run the real server under uvicorn with the production wiring, keys created with the CLI, a fake Ollama server and a fake CRM over HTTP (planning, tool call, approval, cost, trace, audit, retry, cancel and resume).
 
+### Enterprise infrastructure (Phase 6)
+
+- Provider routing: Anthropic (Messages API) and Google (Gemini `generateContent`) adapters next to Ollama and OpenAI, all with tool calling translated to each API (Gemini's thought signatures are carried across turns). A hosted provider is used only when its key is set. `MODEL_ROUTES` gives the planner, the reviewer, the browser and each specialist agent its own model chain; routes not listed use `DEFAULT_MODEL` and `FALLBACK_MODEL`, and an unknown route or provider stops the backend at startup.
+- Model fallback: every call tries its chain in order on outages, timeouts, rate limits and authentication errors. A circuit breaker per model skips a model after `LLM_CIRCUIT_FAILURES` consecutive failures for `LLM_CIRCUIT_COOLDOWN_SECONDS`, then lets one request through to test it. Breaker changes are logged, skipped models appear in run traces, and both are counted in `/metrics`.
+- Distributed caching: `CACHE_BACKEND=redis` (shared by every backend process) or `memory`. Embeddings are cached per text (`EMBEDDING_CACHE_TTL_SECONDS`, 7 days); chat answers only when `LLM_CACHE_TTL_SECONDS` is above 0, and only complete text answers (no tool calls, no answers cut by a token limit). Keys hash the tenant with the whole request (messages, tools, model chain, parameters), so tenants never share entries. A cache that fails or is slower than `CACHE_TIMEOUT_SECONDS` counts as a miss; hits, misses, stores and errors are counted in `/metrics`. A cache hit makes no model call and records no usage.
+- Reliability: `GET /ready` reports readiness separately from `/health` (database required; cache and Qdrant optional, reported as `degraded`; `starting` and `draining` answer 503). On shutdown the backend refuses new runs and document uploads (503 over HTTP, the busy reply in Slack) and gives runs and ingestion in progress `SHUTDOWN_GRACE_SECONDS` to finish; the image limits uvicorn's wait for open HTTP requests to 10 seconds, so the drain always starts.
+- Backups: `python -m app.core.backup DEST` copies the SQLite database while the backend runs (SQLite online backup, checked with `PRAGMA integrity_check`).
+- Enterprise deployment workflows: a release workflow (`.github/workflows/release.yml`) that, for a `vX.Y.Z` tag, runs the whole CI and publishes versioned backend and Control Center images to GHCR with an SBOM and build provenance; a production Compose stack (`infrastructure/compose/docker-compose.prod.yml`) with the released images, secrets in files, Redis behind a password, Qdrant behind an API key, a read-only backend filesystem, ports on `127.0.0.1` only, log rotation and startup gated on `/ready`; and a runbook for releasing, deploying, upgrading, rolling back, backing up and restoring: [docs/deployment.md](docs/deployment.md).
+- Go gateway evaluation: the Go prototype was built, measured and reviewed; it is not adopted for now, and its useful ideas (breaker, Redis cache) were brought into the backend with its defects fixed. See [docs/go-gateway-evaluation.md](docs/go-gateway-evaluation.md).
+- Scaling limit: one backend process per SQLite database, because run state, cancellation and recovery live in the process. Several replicas need PostgreSQL persistence, which is planned.
+- Tests mock every provider API over HTTP (no test calls Anthropic, Google, OpenAI or Ollama); a Redis integration test runs against a real Redis in CI, and CI smoke-tests the production stack with the images it builds (readiness, credentials on Redis and Qdrant, operator commands on the read-only filesystem, graceful stop).
+
 ### Control Center (`frontend/`)
 
 - Next.js + React + TypeScript + TailwindCSS app.
@@ -313,12 +325,12 @@ flowchart TB
 ### Infrastructure and CI
 
 - Dockerfiles for the backend and the Control Center (non-root, with health checks).
-- Docker Compose stack in `infrastructure/compose/`: backend (with a volume for its SQLite data and a read-only `config/` folder for the tools file), Control Center, Qdrant, Postgres, and Ollama as an opt-in profile.
-- GitHub Actions workflow: backend lint (ruff) and tests (pytest, Python 3.11 and 3.12), frontend lint, typecheck, tests and build, compose validation and image builds, and a smoke test of the compose stack (`infrastructure/compose/smoke-test.sh`: the backend container starts, keys are created with the CLI, and health, authentication and roles are checked over HTTP).
+- Docker Compose stack in `infrastructure/compose/`: backend (with a volume for its SQLite data and a read-only `config/` folder for the tools file), Control Center, Qdrant, Redis (cache), Postgres, and Ollama as an opt-in profile. A separate production stack, `docker-compose.prod.yml` (Phase 6, above).
+- GitHub Actions workflows: `ci.yml` runs backend lint (ruff) and tests (pytest, Python 3.11 and 3.12, with real Qdrant and Redis for the integration tests), frontend lint, typecheck, tests and build, compose validation and image builds, a smoke test of the development stack (`infrastructure/compose/smoke-test.sh`: the backend container starts, keys are created with the CLI, and health, readiness, authentication and roles are checked over HTTP) and one of the production stack (`infrastructure/compose/prod-smoke-test.sh`). `release.yml` publishes images for version tags.
 
 ### Not implemented yet
 
-User accounts and single sign-on, custom roles (the four roles are fixed), budgets or limits on cost, JavaScript rendering in the Browser agent, document formats other than PDF, OCR, Graph RAG, episodic memory, database tools, vendor-specific connectors, the marketplace, third-party agent integrations, request rate limiting, the API gateway and the WebSocket interface are **planned**, not implemented. See the [Roadmap](#roadmap).
+User accounts and single sign-on, custom roles (the four roles are fixed), budgets or limits on cost, JavaScript rendering in the Browser agent, document formats other than PDF, OCR, Graph RAG, episodic memory, database tools, vendor-specific connectors, the marketplace, third-party agent integrations, request rate limiting, the API gateway, the WebSocket interface, PostgreSQL persistence and running several backend replicas are **planned**, not implemented. See the [Roadmap](#roadmap).
 
 ## Tech Stack
 
@@ -334,7 +346,7 @@ User accounts and single sign-on, custom roles (the four roles are fixed), budge
 | Code Isolation | gVisor | Isolated code execution environment |
 | Infrastructure | Docker, Docker Compose | Reproducible deployment |
 
-> This table describes the target stack. In use today: Python 3.11+, FastAPI, Pydantic, pypdf, jsonschema and pytest in `backend/`, Qdrant for document vectors, SQLite as the initial persistence layer, Ollama or OpenAI for models and embeddings, and Next.js for the Control Center. Everything else is planned or exists only in prototypes. Technology choices will evolve as implementation and performance requirements become clearer. Planned additions include PostgreSQL persistence and an optional Go gateway.
+> This table describes the target stack. In use today: Python 3.11+, FastAPI, Pydantic, pypdf, jsonschema and pytest in `backend/`, Qdrant for document vectors, SQLite as the initial persistence layer, Redis as a cache for model answers and embeddings (not for conversation state, which is in SQLite), Ollama, OpenAI, Anthropic or Google for models (Ollama or OpenAI for embeddings), Next.js for the Control Center, and Docker Compose with GitHub Actions for deployment. Everything else is planned or exists only in prototypes. Technology choices will evolve as implementation and performance requirements become clearer. Planned additions include PostgreSQL persistence; the optional Go gateway was evaluated in Phase 6 and is not adopted for now ([docs/go-gateway-evaluation.md](docs/go-gateway-evaluation.md)).
 
 ## Initial Use Case: Document Intelligence
 
@@ -381,6 +393,7 @@ docker compose -f infrastructure/compose/docker-compose.yml ps
 | Control Center | <http://localhost:3000> |
 | Backend | <http://localhost:8000/health>, docs at <http://localhost:8000/docs> |
 | Qdrant | <http://localhost:6333> (used by the backend when `KNOWLEDGE_ENABLED=true`) |
+| Redis | `localhost:6379` (cache for embeddings, and for chat answers when `LLM_CACHE_TTL_SECONDS` is set) |
 | Postgres | `localhost:5432` (started, not used by the backend yet) |
 
 To run local models, add the Ollama service with `--profile ollama` and pull a model:
@@ -390,7 +403,7 @@ docker compose -f infrastructure/compose/docker-compose.yml --profile ollama up 
 docker compose -f infrastructure/compose/docker-compose.yml exec ollama ollama pull llama3.1
 ```
 
-Stop with `down`, or `down -v` to also delete the volumes. See [`infrastructure/README.md`](infrastructure/README.md).
+Stop with `down`, or `down -v` to also delete the volumes. See [`infrastructure/README.md`](infrastructure/README.md). To run KoreAI on a server, use the production stack instead: [docs/deployment.md](docs/deployment.md).
 
 ### 3. Option B: install and start the backend by hand
 
@@ -533,6 +546,7 @@ Used by the backend today:
 | `OPENAI_BASE_URL` | OpenAI or OpenAI-compatible endpoint | `https://api.openai.com/v1` |
 | `OLLAMA_BASE_URL` | Ollama server | `http://localhost:11434` |
 | `LLM_TIMEOUT_SECONDS` | Per-request timeout for every provider | `60` |
+| `SHUTDOWN_GRACE_SECONDS` | On shutdown, how long runs and document ingestion in progress may take to finish (Phase 6) | `20` |
 
 Agent runtime (read when the runs API is enabled, or by code that calls the `from_env` helpers):
 
@@ -601,6 +615,23 @@ Security and observability (Phase 5):
 | `SANDBOX_TIMEOUT_SECONDS` / `SANDBOX_MEMORY_MB` / `SANDBOX_CPUS` / `SANDBOX_PIDS_LIMIT` | Limits per sandbox run | `10` / `256` / `1` / `64` |
 | `<NAME>_FILE` | Read the secret `<NAME>` (`RUNS_API_KEY`, `METRICS_TOKEN`, `OPENAI_API_KEY`, `QDRANT_API_KEY`, `SLACK_BOT_TOKEN`, `SLACK_SIGNING_SECRET`, connector credentials) from this file | none |
 
+Enterprise infrastructure (Phase 6):
+
+| Variable | Purpose | Default |
+|---|---|---|
+| `ANTHROPIC_API_KEY` | Enables the `anthropic` provider | none |
+| `ANTHROPIC_BASE_URL` / `ANTHROPIC_MAX_TOKENS` | Anthropic endpoint / most tokens per answer (the API requires a cap) | `https://api.anthropic.com/v1` / `4096` |
+| `GOOGLE_API_KEY` | Enables the `google` provider (Gemini API) | none |
+| `GOOGLE_BASE_URL` | Gemini API endpoint | `https://generativelanguage.googleapis.com/v1beta` |
+| `MODEL_ROUTES` | Per-agent model chains, JSON: route (`planner`, `reviewer`, `browser`, `researcher`, `analyst`, `developer`, `creative`) to a model or a list of models, primary first | none |
+| `LLM_CIRCUIT_FAILURES` / `LLM_CIRCUIT_COOLDOWN_SECONDS` | Consecutive failures that open a model's circuit (0 turns breakers off) / how long it stays open | `5` / `30` |
+| `CACHE_BACKEND` | `none`, `memory` (one process) or `redis` | `none` |
+| `REDIS_URL` | Redis connection (`redis://`, `rediss://` or `unix://`); required with `CACHE_BACKEND=redis` | none |
+| `CACHE_KEY_PREFIX` / `CACHE_TIMEOUT_SECONDS` / `CACHE_MEMORY_MAX_ENTRIES` | Prefix of every key / most time a cache operation may take / entries kept by the memory backend | `koreai` / `0.5` / `10000` |
+| `LLM_CACHE_TTL_SECONDS` / `EMBEDDING_CACHE_TTL_SECONDS` | How long chat answers (0: not cached) / embeddings are reused | `0` / `604800` |
+
+The secrets `ANTHROPIC_API_KEY`, `GOOGLE_API_KEY` and `REDIS_URL` can also be read from `<NAME>_FILE`.
+
 Used by the Control Center (`frontend/`):
 
 | Variable | Purpose | Default |
@@ -611,10 +642,7 @@ Planned (not read by any code yet):
 
 | Variable | Purpose | Default |
 |---|---|---|
-| `ANTHROPIC_API_KEY` | Anthropic provider credentials | None |
-| `GOOGLE_API_KEY` | Google provider credentials | None |
 | `DATABASE_URL` | Database connection | Local development configuration |
-| `REDIS_URL` | Redis connection | `redis://localhost:6379` |
 
 **Security note:** development credentials and default database passwords must never be reused in production. Configure secrets, database access, network restrictions, and sandbox isolation according to the deployment environment.
 
@@ -684,12 +712,12 @@ KoreAI is being developed incrementally. The following capabilities are planned 
 
 ### Phase 6 — Enterprise Infrastructure
 
-- [ ] Expand provider routing.
-- [ ] Implement model fallback.
-- [ ] Introduce distributed caching.
-- [ ] Evaluate the Go gateway.
-- [ ] Improve scalability and reliability.
-- [ ] Prepare enterprise deployment workflows.
+- [x] Expand provider routing (Anthropic and Google adapters, per-agent model routes).
+- [x] Implement model fallback (per-call model chains with a circuit breaker per model).
+- [x] Introduce distributed caching (Redis or in-memory cache for model answers and embeddings, per tenant).
+- [x] Evaluate the Go gateway (measured and reviewed; not adopted for now, see `docs/go-gateway-evaluation.md`).
+- [x] Improve scalability and reliability (readiness endpoint, graceful shutdown, online SQLite backups).
+- [x] Prepare enterprise deployment workflows (release images on GHCR, production Compose stack, deployment runbook).
 
 ### Phase 7 — Multimodal Capabilities
 
@@ -705,19 +733,21 @@ The current repository organization:
 KoreAI/
 ├── backend/            # FastAPI backend (LLM layer, agent runtime, knowledge, memory, tools, security; see backend/README.md)
 │   ├── app/            # api, core, agents, orchestration, knowledge, memory, tools, integrations, security, observability
-│   ├── tests/          # pytest (LLMs, embeddings, HTTP, Slack and Docker mocked; one Qdrant integration test)
+│   ├── tests/          # pytest (LLMs, embeddings, HTTP, Slack and Docker mocked; Qdrant and Redis integration tests)
 │   ├── tools.example.json  # example tools file (connectors, permissions)
 │   └── pyproject.toml
 ├── frontend/           # Control Center (Next.js); /dashboard keeps the earlier prototype
 ├── integrations/
 │   └── slack/          # Slack app manifest and setup (the code is in backend/app/integrations/slack)
 ├── infrastructure/
-│   └── compose/        # docker-compose.yml: backend, frontend, Qdrant, Postgres, optional Ollama; config/ for tools.json
+│   └── compose/        # docker-compose.yml (development: backend, frontend, Qdrant, Redis, Postgres, optional Ollama),
+│                       # docker-compose.prod.yml (production), smoke tests, config/ for tools.json, secrets/ (not committed)
+├── docs/               # deployment.md (runbook), go-gateway-evaluation.md
 ├── prototypes/         # Experimental prototypes, not wired into the backend
 │   ├── kore-ai/        # proxy, .kore policy parser, Go proxy, Guardian security modules
 │   └── docker/         # early Docker/Redis files
 ├── .github/
-│   └── workflows/      # ci.yml: lint, tests, builds
+│   └── workflows/      # ci.yml: lint, tests, builds, smoke tests; release.yml: images on GHCR
 ├── .gitignore
 └── README.md
 ```
@@ -786,9 +816,9 @@ KoreAI is currently in pre-alpha development. The target architecture described 
 | `prototypes/kore-ai/kore-ai/security/*.py` | Tenant registry and Guardian policy validator, self-contained. | Not migrated: `backend/app/security/` was built from the spec in Phase 5; kept for reference only. |
 | `prototypes/kore-ai/kore-ai/kore-ai/parser/` | `.kore` route-policy lexer/parser; `lexer.py` has indentation errors and does not import. | Not in the KoreAI.txt roadmap; kept for reference only. |
 | `prototypes/kore-ai/kore-ai/engine.py`, `interface/` | Import modules that do not exist (`kore_ai.*`, `engine.*`). | Not runnable; kept for reference only. |
-| `prototypes/kore-ai/**/*.go` | Go proxy, cache, circuit breaker, security middleware. | Input for the optional Go gateway evaluation (Phase 6). |
+| `prototypes/kore-ai/**/*.go` | Go proxy, cache, circuit breaker, security middleware; builds, no tests. | Evaluated in Phase 6 and not adopted for now ([docs/go-gateway-evaluation.md](docs/go-gateway-evaluation.md)); kept for reference only. |
 | `prototypes/kore-ai/tests/test.py` | Imports a missing `engine` package; does not run. | Superseded by `backend/tests/`. |
-| `prototypes/docker/` | `redis.conf` contains Compose YAML; `grafana-dashboard.json` is an editor error dump. | To be replaced by `infrastructure/`. |
+| `prototypes/docker/` | `redis.conf` contains Compose YAML; `grafana-dashboard.json` is an editor error dump. | Superseded by `infrastructure/compose/` (Redis is configured there since Phase 6); kept for reference only. |
 
 The immediate engineering priority is to consolidate the existing codebase, establish a reliable core, and deliver a working end-to-end agent workflow. Features described as planned or targeted must not be interpreted as production-ready functionality.
 
