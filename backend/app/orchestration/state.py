@@ -2,8 +2,9 @@
 
 State changes go through methods that check the transition is allowed, so a
 run can never, for example, go from ``completed`` back to ``running``.
-State is kept in memory (:class:`InMemoryRunStore`); persistence is not part
-of Phase 2.
+Runs are kept by a :class:`RunStore`: :class:`InMemoryRunStore` here, or the
+SQLite-backed task memory (:class:`app.memory.SQLiteRunStore`), which keeps
+finished runs across restarts.
 """
 
 from __future__ import annotations
@@ -11,11 +12,13 @@ from __future__ import annotations
 import uuid
 from datetime import UTC, datetime
 from enum import StrEnum
+from typing import Protocol
 
 from pydantic import BaseModel, Field, computed_field
 
 from app.agents import GuardianFinding, Review
 from app.core.llm import Usage
+from app.knowledge.citations import Citation, sort_citations
 
 from .plan import Plan
 
@@ -71,6 +74,8 @@ class TaskState(BaseModel):
     error: str | None = None
     model: str | None = None
     usage: Usage = Field(default_factory=Usage)
+    #: Document passages cited in ``output``, with run-wide labels.
+    citations: list[Citation] = Field(default_factory=list)
     started_at: datetime | None = None
     finished_at: datetime | None = None
 
@@ -90,9 +95,17 @@ class TaskState(BaseModel):
         self._move(TaskStatus.RUNNING)
         self.started_at = _now()
 
-    def succeed(self, output: str, *, model: str | None, usage: Usage) -> None:
+    def succeed(
+        self,
+        output: str,
+        *,
+        model: str | None,
+        usage: Usage,
+        citations: list[Citation] | None = None,
+    ) -> None:
         self._move(TaskStatus.SUCCEEDED)
         self.output, self.model, self.usage = output, model, usage
+        self.citations = list(citations or [])
         self.finished_at = _now()
 
     def fail(self, error: str, *, usage: Usage | None = None) -> None:
@@ -113,6 +126,10 @@ class Run(BaseModel):
 
     id: str = Field(default_factory=lambda: uuid.uuid4().hex)
     objective: str
+    #: Tenant the run works for: its documents and conversations. ``None``: no tenant.
+    tenant_id: str | None = None
+    #: Conversation the run belongs to (conversation memory), if any.
+    conversation_id: str | None = None
     status: RunStatus = RunStatus.PLANNING
     plan: Plan | None = None
     tasks: list[TaskState] = Field(default_factory=list)
@@ -131,6 +148,19 @@ class Run(BaseModel):
             if task.id == task_id:
                 return task
         raise KeyError(task_id)
+
+    @computed_field
+    @property
+    def citations(self) -> list[Citation]:
+        """Passages cited in the result: those of the plan's final tasks."""
+        if self.plan is None or not self.tasks:
+            return []
+        final = set(self.plan.final_task_ids())
+        return sort_citations(c for t in self.tasks if t.id in final for c in t.citations)
+
+    @property
+    def finished(self) -> bool:
+        return self.status in (RunStatus.COMPLETED, RunStatus.FAILED)
 
     @computed_field
     @property
@@ -186,6 +216,24 @@ class Run(BaseModel):
         self.fail(reason)
 
 
+class RunStore(Protocol):
+    """Where the orchestrator keeps runs.
+
+    ``save`` adds a new run; ``update`` records the new state of a run that
+    was saved before (the orchestrator calls it when the run finishes).
+    ``list`` returns the runs of one tenant (``None``: runs without a
+    tenant), most recent first.
+    """
+
+    def save(self, run: Run) -> None: ...
+
+    def update(self, run: Run) -> None: ...
+
+    def get(self, run_id: str) -> Run | None: ...
+
+    def list(self, *, tenant_id: str | None = None, limit: int | None = None) -> list[Run]: ...
+
+
 class InMemoryRunStore:
     """Keeps runs in process memory, dropping the oldest beyond ``max_runs``."""
 
@@ -201,9 +249,15 @@ class InMemoryRunStore:
         while len(self._runs) > self._max_runs:
             del self._runs[next(iter(self._runs))]
 
+    def update(self, run: Run) -> None:
+        # Runs are held by reference, so their state is already current.
+        if run.id not in self._runs:
+            self.save(run)
+
     def get(self, run_id: str) -> Run | None:
         return self._runs.get(run_id)
 
-    def list(self) -> list[Run]:
-        """Runs, most recent first."""
-        return list(reversed(self._runs.values()))
+    def list(self, *, tenant_id: str | None = None, limit: int | None = None) -> list[Run]:
+        """Runs of ``tenant_id`` (``None``: runs without a tenant), most recent first."""
+        runs = [r for r in reversed(self._runs.values()) if r.tenant_id == tenant_id]
+        return runs[:limit] if limit is not None else runs

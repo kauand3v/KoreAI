@@ -10,7 +10,8 @@ from __future__ import annotations
 import logging
 from collections.abc import Sequence
 
-from app.agents import ChatClient, StructuredOutputError, parse_json_object
+from app.agents import ChatClient, HistoryMessage, StructuredOutputError, parse_json_object
+from app.agents.llm_agent import render_history
 from app.core.llm import ChatRequest, LLMError, Message, ModelRef, Usage
 
 from .plan import Plan, PlanValidationError
@@ -32,6 +33,8 @@ Rules:
 - Tasks without dependencies between them run in parallel.
 - The result of the tasks that nothing depends on is the final answer to the user, \
 so make sure those tasks produce it.
+- If earlier messages of the conversation are given, the objective may refer to \
+them: write instructions that are complete on their own.
 
 Answer with one JSON object and nothing else:
 {{"tasks": [{{"id": "...", "agent": "...", "instruction": "...", "depends_on": []}}]}}\
@@ -66,9 +69,16 @@ class Planner:
         self._max_attempts = max_attempts
 
     async def plan(
-        self, objective: str, agents: Sequence[tuple[str, str]], *, max_tasks: int
+        self,
+        objective: str,
+        agents: Sequence[tuple[str, str]],
+        *,
+        max_tasks: int,
+        history: Sequence[HistoryMessage] = (),
     ) -> tuple[Plan, Usage]:
         """Plan ``objective`` using ``agents`` (``(name, description)`` pairs).
+
+        ``history`` holds earlier messages of the conversation, oldest first.
 
         Returns the plan and the tokens spent on it, all attempts included.
         Usage is returned per call, not stored, so concurrent runs sharing one
@@ -81,9 +91,12 @@ class Planner:
             agents="\n".join(f"- {name}: {description}" for name, description in agents),
             max_tasks=max_tasks,
         )
+        user = f"Objective:\n{objective}"
+        if history:
+            user = f"{render_history(list(history))}\n\n{user}"
         messages = [
             Message(role="system", content=system),
-            Message(role="user", content=f"Objective:\n{objective}"),
+            Message(role="user", content=user),
         ]
         usage = Usage()
         last_error = ""

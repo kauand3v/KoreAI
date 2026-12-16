@@ -1,5 +1,8 @@
 """Model provider abstraction (KoreAI spec, "Model and Provider Abstraction").
 
+Embeddings for document retrieval: :class:`EmbeddingProvider` (implemented by
+the Ollama and OpenAI adapters) and :class:`Embedder` / :func:`build_embedder`.
+
 Typical use::
 
     router = build_router(LLMSettings.from_env())
@@ -11,6 +14,13 @@ from __future__ import annotations
 
 from .base import LLMProvider
 from .config import LLMSettings
+from .embeddings import (
+    Embedder,
+    EmbeddingProvider,
+    EmbeddingResponse,
+    EmbeddingResult,
+    build_embedder,
+)
 from .errors import (
     AllModelsFailedError,
     AuthenticationError,
@@ -57,6 +67,10 @@ __all__ = [
     "ChatRequest",
     "ChatResponse",
     "ConfigurationError",
+    "Embedder",
+    "EmbeddingProvider",
+    "EmbeddingResponse",
+    "EmbeddingResult",
     "InvalidRequestError",
     "LLMError",
     "LLMProvider",
@@ -72,6 +86,7 @@ __all__ = [
     "ProviderUnavailableError",
     "RateLimitError",
     "Usage",
+    "build_embedder",
     "build_registry",
     "build_router",
 ]

@@ -18,8 +18,25 @@ Lifecycle of one :meth:`Orchestrator.run` call:
 
 The :class:`GuardianAgent`, when configured, checks the objective before
 step 1 (a blocked objective fails the run before any model is called) and
-each task output in step 2 (a blocked output fails its task and is not
-stored, passed on or returned).
+each task output in step 2, with the document passages it cites (a blocked
+output fails its task and is not stored, passed on or returned).
+
+Knowledge and memory (Phase 3):
+
+- A run may belong to a **tenant**. Agents that search documents (the
+  Researcher with a retriever) search only that tenant's documents, and the
+  tenant comes from the run, never from a plan or an instruction.
+- **Citations.** Agents cite document passages with labels like ``[S1]``.
+  When a task finishes, its labels are moved to run-wide numbering (one label
+  per passage across the run), so results combined by later tasks stay
+  consistent. Task inputs carry the citations of the results they quote, the
+  run's result lists the passages it cites (``run.citations``), and the
+  Reviewer receives them to check the cited claims.
+- **Conversation memory.** A run in a conversation gives the planner and
+  every agent the conversation's earlier messages, and a completed run adds
+  its objective and result to the conversation.
+- **Task memory.** The run store records every run with its tasks, outputs
+  and citations; with the SQLite store they outlive the process.
 
 :meth:`Orchestrator.run` executes a run and waits for it;
 :meth:`Orchestrator.submit` starts it in the background and returns the run
@@ -30,6 +47,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from typing import Protocol
 
 from app.agents import (
     AgentError,
@@ -38,21 +56,45 @@ from app.agents import (
     BrowserAgent,
     BrowserSettings,
     ChatClient,
+    ChunkRetriever,
     GuardianAgent,
     GuardianPolicy,
+    HistoryMessage,
     ReviewerAgent,
     SafeFetcher,
     TaskInput,
     build_specialists,
 )
 from app.agents.guardian import describe as describe_findings
+from app.core.tenancy import validate_tenant_id
+from app.knowledge.citations import Citation, CitationRegistry
 
 from .config import OrchestrationSettings
 from .plan import Plan, PlanValidationError
 from .planner import Planner, PlanningError
-from .state import InMemoryRunStore, Run, RunStatus, TaskState, TaskStatus
+from .state import InMemoryRunStore, Run, RunStatus, RunStore, TaskState, TaskStatus
 
 logger = logging.getLogger(__name__)
+
+
+class ConversationMemory(Protocol):
+    """What the orchestrator needs from conversation memory
+    (:class:`app.memory.ConversationStore` implements it)."""
+
+    def exists(self, tenant_id: str, conversation_id: str) -> bool: ...
+
+    def history(self, tenant_id: str, conversation_id: str) -> list[HistoryMessage]: ...
+
+    def record_turn(
+        self,
+        tenant_id: str,
+        conversation_id: str,
+        *,
+        run_id: str,
+        objective: str,
+        output: str,
+        citations: list[Citation],
+    ) -> None: ...
 
 
 class Orchestrator:
@@ -64,15 +106,17 @@ class Orchestrator:
         reviewer: ReviewerAgent | None = None,
         guardian: GuardianAgent | None = None,
         settings: OrchestrationSettings | None = None,
-        store: InMemoryRunStore | None = None,
+        store: RunStore | None = None,
+        memory: ConversationMemory | None = None,
     ):
         self.agents = agents
         self.planner = planner
         self.guardian = guardian
+        self.memory = memory
         self._background: set[asyncio.Task[Run]] = set()
         self.settings = settings or OrchestrationSettings()
         self.reviewer = reviewer if self.settings.review_results else None
-        self.store = store or InMemoryRunStore()
+        self.store: RunStore = store or InMemoryRunStore()
         # MAX_PARALLEL_AGENTS bounds the tasks of all runs in flight on this
         # orchestrator, not of each run separately. asyncio primitives belong
         # to one event loop, so the semaphore is recreated if the loop changes
@@ -87,15 +131,33 @@ class Orchestrator:
             self._slots_loop = loop
         return self._slots
 
-    def create_run(self, objective: str) -> Run:
+    def create_run(
+        self,
+        objective: str,
+        *,
+        tenant_id: str | None = None,
+        conversation_id: str | None = None,
+    ) -> Run:
         """Create and store a run, after the Guardian's objective checks.
 
-        A blocked objective gives a run that is already ``failed``.
+        A blocked objective gives a run that is already ``failed``. Raises
+        ``ValueError`` for an empty objective, an invalid tenant, or a
+        conversation without memory or without a tenant, and ``LookupError``
+        for a conversation the tenant does not have.
         """
         objective = objective.strip()
         if not objective:
             raise ValueError("objective must not be empty")
-        run = Run(objective=objective)
+        if tenant_id is not None:
+            validate_tenant_id(tenant_id)
+        if conversation_id is not None:
+            if self.memory is None:
+                raise ValueError("conversation memory is not enabled")
+            if tenant_id is None:
+                raise ValueError("a conversation needs a tenant")
+            if not self.memory.exists(tenant_id, conversation_id):
+                raise LookupError("conversation not found")
+        run = Run(objective=objective, tenant_id=tenant_id, conversation_id=conversation_id)
         if self.guardian is not None:
             findings = self.guardian.check_objective(objective)
             if findings:
@@ -105,7 +167,14 @@ class Orchestrator:
         self.store.save(run)
         return run
 
-    async def run(self, objective: str, *, agent: str | None = None) -> Run:
+    async def run(
+        self,
+        objective: str,
+        *,
+        agent: str | None = None,
+        tenant_id: str | None = None,
+        conversation_id: str | None = None,
+    ) -> Run:
         """Execute ``objective`` and return the finished run.
 
         Errors from planning, agents or the review are recorded on the run
@@ -114,15 +183,23 @@ class Orchestrator:
         run and its unfinished tasks are marked failed before the exception
         propagates, so no run is left in an active state.
         """
-        return await self.execute(self.create_run(objective), agent=agent)
+        run = self.create_run(objective, tenant_id=tenant_id, conversation_id=conversation_id)
+        return await self.execute(run, agent=agent)
 
-    def submit(self, objective: str, *, agent: str | None = None) -> Run:
+    def submit(
+        self,
+        objective: str,
+        *,
+        agent: str | None = None,
+        tenant_id: str | None = None,
+        conversation_id: str | None = None,
+    ) -> Run:
         """Start a run in the background and return it immediately.
 
         Must be called from a running event loop. Follow the run through
         :attr:`store`; :meth:`aclose` cancels runs still in flight.
         """
-        run = self.create_run(objective)
+        run = self.create_run(objective, tenant_id=tenant_id, conversation_id=conversation_id)
         if run.status is not RunStatus.FAILED:
             task = asyncio.create_task(self.execute(run, agent=agent), name=f"run-{run.id}")
             self._background.add(task)
@@ -155,6 +232,16 @@ class Orchestrator:
             run.abort(f"internal error: {type(exc).__name__}")
             logger.exception("run crashed run_id=%s", run.id)
             raise
+        finally:
+            self._persist(run)
+
+    def _persist(self, run: Run) -> None:
+        try:
+            self.store.update(run)
+        except Exception:
+            # The run already holds its result; losing the record is logged,
+            # not turned into a failure.
+            logger.exception("run could not be stored run_id=%s", run.id)
 
     async def aclose(self) -> None:
         """Cancel background runs and release agents' resources."""
@@ -166,10 +253,31 @@ class Orchestrator:
             if close := getattr(agent, "aclose", None):
                 await close()
 
+    def _history(self, run: Run) -> list[HistoryMessage]:
+        if self.memory is None or run.tenant_id is None or run.conversation_id is None:
+            return []
+        return self.memory.history(run.tenant_id, run.conversation_id)
+
+    def _record_turn(self, run: Run) -> None:
+        if self.memory is None or run.tenant_id is None or run.conversation_id is None:
+            return
+        try:
+            self.memory.record_turn(
+                run.tenant_id,
+                run.conversation_id,
+                run_id=run.id,
+                objective=run.objective,
+                output=run.output or "",
+                citations=run.citations,
+            )
+        except Exception:
+            logger.exception("conversation turn not recorded run_id=%s", run.id)
+
     async def _drive(self, run: Run, agent: str | None) -> Run:
         objective = run.objective
+        history = self._history(run)
         try:
-            plan = await self._plan(run, agent)
+            plan = await self._plan(run, agent, history)
         except (PlanningError, PlanValidationError) as exc:
             if isinstance(exc, PlanningError):
                 run.planning_usage = exc.usage
@@ -178,7 +286,7 @@ class Orchestrator:
             return run
 
         run.start(plan)
-        await self._execute(run)
+        await self._execute(run, history)
 
         failed = [t for t in run.tasks if t.status is not TaskStatus.SUCCEEDED]
         if failed:
@@ -193,7 +301,7 @@ class Orchestrator:
         else:
             run.start_review()
             try:
-                run.review = await self.reviewer.review(objective, output)
+                run.review = await self.reviewer.review(objective, output, run.citations)
                 run.review_usage = run.review.usage
             except AgentError as exc:
                 run.review_usage = exc.usage
@@ -202,30 +310,37 @@ class Orchestrator:
                 return run
             run.complete(output)
 
+        self._record_turn(run)
         usage = run.usage
         logger.info(
-            "run completed run_id=%s tasks=%d approved=%s prompt_tokens=%d completion_tokens=%d",
+            "run completed run_id=%s tasks=%d approved=%s citations=%d "
+            "prompt_tokens=%d completion_tokens=%d",
             run.id,
             len(run.tasks),
             run.review.verdict.approved if run.review else None,
+            len(run.citations),
             usage.prompt_tokens,
             usage.completion_tokens,
         )
         return run
 
-    async def _plan(self, run: Run, agent: str | None) -> Plan:
+    async def _plan(self, run: Run, agent: str | None, history: list[HistoryMessage]) -> Plan:
         if agent is not None:
             plan = Plan.single(agent, run.objective)
             plan.validate_for(self.agents.names(), max_tasks=self.settings.max_plan_tasks)
             return plan
         plan, run.planning_usage = await self.planner.plan(
-            run.objective, self.agents.describe(), max_tasks=self.settings.max_plan_tasks
+            run.objective,
+            self.agents.describe(),
+            max_tasks=self.settings.max_plan_tasks,
+            history=history,
         )
         return plan
 
-    async def _execute(self, run: Run) -> None:
+    async def _execute(self, run: Run, history: list[HistoryMessage]) -> None:
         done = {task.id: asyncio.Event() for task in run.tasks}
         slots = self._semaphore()
+        citations = CitationRegistry()
 
         async def execute(state: TaskState) -> None:
             try:
@@ -238,7 +353,7 @@ class Orchestrator:
                     state.skip(f"dependencies did not succeed: {', '.join(blocked)}")
                     return
                 async with slots:
-                    await self._run_task(run, state)
+                    await self._run_task(run, state, history, citations)
             finally:
                 done[state.id].set()
 
@@ -258,21 +373,31 @@ class Orchestrator:
             await asyncio.gather(*workers, return_exceptions=True)
             raise
 
-    async def _run_task(self, run: Run, state: TaskState) -> None:
+    async def _run_task(
+        self,
+        run: Run,
+        state: TaskState,
+        history: list[HistoryMessage],
+        citations: CitationRegistry,
+    ) -> None:
         agent = self.agents.get(state.agent)
+        inputs = [
+            TaskInput(
+                task_id=dep.id,
+                agent=dep.agent,
+                instruction=dep.instruction,
+                output=dep.output or "",
+                citations=dep.citations,
+            )
+            for dep in (run.task(d) for d in state.depends_on)
+        ]
         task = AgentTask(
             task_id=state.id,
             objective=run.objective,
             instruction=state.instruction,
-            inputs=[
-                TaskInput(
-                    task_id=dep.id,
-                    agent=dep.agent,
-                    instruction=dep.instruction,
-                    output=dep.output or "",
-                )
-                for dep in (run.task(d) for d in state.depends_on)
-            ],
+            inputs=inputs,
+            tenant_id=run.tenant_id,
+            history=history,
         )
         state.start()
         logger.info("task started run_id=%s task=%s agent=%s", run.id, state.id, state.agent)
@@ -288,8 +413,16 @@ class Orchestrator:
             logger.exception("task crashed run_id=%s task=%s", run.id, state.id)
             state.fail(f"unexpected error: {type(exc).__name__}: {exc}")
         else:
+            output, cited = citations.adopt(
+                result.output,
+                result.citations,
+                inherited=(c for item in inputs for c in item.citations),
+            )
+            # Cited passages are returned and stored with the output, so the
+            # Guardian checks them too.
+            checked = "\n\n".join([output, *(c.excerpt for c in cited)])
             findings = (
-                self.guardian.check_output(result.output, task_id=state.id)
+                self.guardian.check_output(checked, task_id=state.id)
                 if self.guardian is not None
                 else []
             )
@@ -300,7 +433,7 @@ class Orchestrator:
                     f"blocked by guardian: {describe_findings(findings)}", usage=result.usage
                 )
             else:
-                state.succeed(result.output, model=result.model, usage=result.usage)
+                state.succeed(output, model=result.model, usage=result.usage, citations=cited)
         logger.info(
             "task finished run_id=%s task=%s status=%s latency_ms=%.0f",
             run.id,
@@ -327,14 +460,19 @@ def build_orchestrator(
     guardian_policy: GuardianPolicy | None = None,
     browser_settings: BrowserSettings | None = None,
     fetcher: SafeFetcher | None = None,
+    retriever: ChunkRetriever | None = None,
+    memory: ConversationMemory | None = None,
+    store: RunStore | None = None,
 ) -> Orchestrator:
     """An orchestrator with the built-in agents on ``client``.
 
     Always: the specialists, Planner, Reviewer and Guardian. The Browser agent
     only when ``browser_settings`` allows at least one domain (or a
-    ``fetcher`` is given).
+    ``fetcher`` is given). With ``retriever`` the Researcher searches the
+    tenant's documents; with ``memory`` runs can belong to conversations;
+    ``store`` replaces the in-memory run store (e.g. with task memory).
     """
-    agents = AgentRegistry(build_specialists(client))
+    agents = AgentRegistry(build_specialists(client, retriever=retriever))
     if fetcher is None and browser_settings is not None and browser_settings.enabled:
         fetcher = SafeFetcher(browser_settings)
     if fetcher is not None:
@@ -345,4 +483,6 @@ def build_orchestrator(
         reviewer=ReviewerAgent(client),
         guardian=GuardianAgent(guardian_policy),
         settings=settings,
+        store=store,
+        memory=memory,
     )

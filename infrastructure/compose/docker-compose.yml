@@ -1,4 +1,4 @@
-# KoreAI — local development stack (Phase 1).
+# KoreAI — local development stack (Phases 1-3).
 #
 # Usage, from the repository root:
 #   cp infrastructure/compose/.env.example infrastructure/compose/.env   # optional
@@ -7,8 +7,8 @@
 # Services:
 #   backend   FastAPI app            http://localhost:8000  (GET /health)
 #   frontend  Control Center (Next)  http://localhost:3000
-#   qdrant    vector database        http://localhost:6333
-#   postgres  relational database    localhost:5432
+#   qdrant    vector database        http://localhost:6333  (used when KNOWLEDGE_ENABLED=true)
+#   postgres  relational database    localhost:5432         (not used by the backend yet)
 #   ollama    local models (opt-in)  http://localhost:11434  -> add `--profile ollama`
 #
 # Development credentials only. Never reuse them in production.
@@ -48,10 +48,28 @@ services:
       RUNS_API_ENABLED: ${RUNS_API_ENABLED:-false}
       RUNS_API_KEY: ${RUNS_API_KEY:-}
       RUNS_API_MAX_ACTIVE: ${RUNS_API_MAX_ACTIVE:-10}
-      # Connection settings for the data services. The Phase 1 backend does not
-      # use them yet; persistence (Postgres) and RAG (Qdrant) arrive in later phases.
-      DATABASE_URL: ${DATABASE_URL:-postgresql://koreai:koreai@postgres:5432/koreai}
+      # Knowledge and memory (Phase 3). Both need RUNS_API_ENABLED and use its key.
+      # SQLite (documents registry, conversations, runs) lives in the backend_data volume.
+      MEMORY_ENABLED: ${MEMORY_ENABLED:-false}
+      KNOWLEDGE_ENABLED: ${KNOWLEDGE_ENABLED:-false}
+      SQLITE_PATH: /data/koreai.db
+      MEMORY_HISTORY_MESSAGES: ${MEMORY_HISTORY_MESSAGES:-}
+      MEMORY_HISTORY_MAX_CHARS: ${MEMORY_HISTORY_MAX_CHARS:-}
       QDRANT_URL: ${QDRANT_URL:-http://qdrant:6333}
+      QDRANT_API_KEY: ${QDRANT_API_KEY:-}
+      QDRANT_COLLECTION: ${QDRANT_COLLECTION:-}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-}
+      EMBEDDING_BATCH_SIZE: ${EMBEDDING_BATCH_SIZE:-}
+      KNOWLEDGE_CHUNK_SIZE: ${KNOWLEDGE_CHUNK_SIZE:-}
+      KNOWLEDGE_CHUNK_OVERLAP: ${KNOWLEDGE_CHUNK_OVERLAP:-}
+      KNOWLEDGE_MAX_UPLOAD_BYTES: ${KNOWLEDGE_MAX_UPLOAD_BYTES:-}
+      KNOWLEDGE_MAX_PAGES: ${KNOWLEDGE_MAX_PAGES:-}
+      KNOWLEDGE_TOP_K: ${KNOWLEDGE_TOP_K:-}
+      KNOWLEDGE_MIN_SCORE: ${KNOWLEDGE_MIN_SCORE:-}
+      # Not used by the backend yet (PostgreSQL persistence is planned).
+      DATABASE_URL: ${DATABASE_URL:-postgresql://koreai:koreai@postgres:5432/koreai}
+    volumes:
+      - backend_data:/data
     depends_on:
       postgres:
         condition: service_healthy
@@ -107,6 +125,7 @@ services:
       - ollama_data:/root/.ollama
 
 volumes:
+  backend_data:
   qdrant_data:
   postgres_data:
   ollama_data:

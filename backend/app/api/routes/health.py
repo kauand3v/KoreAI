@@ -1,7 +1,8 @@
 """Liveness endpoint.
 
-Reports that the API process is up. It does not check external services,
-because the backend does not depend on any in Phase 1.
+Reports that the API process is up. It does not check external services
+(Qdrant, model providers): a liveness probe must not fail because a
+dependency is down.
 """
 
 from datetime import UTC, datetime

@@ -7,18 +7,29 @@
 - :class:`ReviewerAgent`: validates a result against the objective.
 - :class:`GuardianAgent`: rule-based policy and security checks.
 - :class:`BrowserAgent`: fetches allowed web pages and extracts data.
+- :class:`KnowledgeAgent`: answers from the tenant's documents with citations
+  (the Researcher, when document retrieval is configured).
 - :class:`AgentRegistry`: the agents the orchestrator may dispatch to.
 
 The Planner is part of :mod:`app.orchestration`.
 """
 
-from .base import Agent, AgentError, AgentResult, AgentTask, ChatClient, TaskInput
+from .base import (
+    Agent,
+    AgentError,
+    AgentResult,
+    AgentTask,
+    ChatClient,
+    HistoryMessage,
+    TaskInput,
+)
 from .browser import BrowserAgent, BrowserError, BrowserSettings, Page, SafeFetcher
 from .guardian import GuardianAgent, GuardianFinding, GuardianPolicy
+from .knowledge import ChunkRetriever, KnowledgeAgent
 from .llm_agent import LLMAgent, render_task
 from .registry import AgentRegistry, UnknownAgentError
 from .reviewer import Review, ReviewerAgent, ReviewVerdict
-from .specialists import SPECIALISTS, AgentSpec, build_specialists
+from .specialists import RESEARCHER_WITH_DOCUMENTS, SPECIALISTS, AgentSpec, build_specialists
 from .structured import StructuredOutputError, parse_json_object
 
 __all__ = [
@@ -38,6 +49,10 @@ __all__ = [
     "AgentSpec",
     "AgentTask",
     "ChatClient",
+    "ChunkRetriever",
+    "HistoryMessage",
+    "KnowledgeAgent",
+    "RESEARCHER_WITH_DOCUMENTS",
     "LLMAgent",
     "Review",
     "ReviewVerdict",
