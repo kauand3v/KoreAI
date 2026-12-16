@@ -230,7 +230,7 @@ flowchart TB
 7. The orchestration engine consolidates the results.
 8. The final response is returned through the gateway as JSON or a streamed response.
 
-> The diagram above describes the intended platform architecture. It is **not implemented yet**: today the repository contains a FastAPI backend skeleton with a model provider abstraction, an initial Control Center, and experimental prototypes (see [Current Features](#current-features) and [Development Status](#development-status)). The target platform additionally introduces a dedicated Control Center, Slack integration, an explicit Reviewer stage, and a consolidated FastAPI backend — see the roadmap and target structure below.
+> The diagram above describes the intended platform architecture. It is **not implemented yet** as drawn: today the repository contains a FastAPI backend with a model provider abstraction, the agent runtime, document retrieval and memory, an initial Control Center, and experimental prototypes (see [Current Features](#current-features) and [Development Status](#development-status)). The target platform additionally introduces a dedicated Control Center, Slack integration, an explicit Reviewer stage, and a consolidated FastAPI backend — see the roadmap and target structure below.
 
 ## Current Features
 
@@ -243,7 +243,7 @@ flowchart TB
 - `GET /health` liveness endpoint returning service name, version, environment and timestamp.
 - Settings loaded from environment variables and an optional `.env` file (Pydantic Settings).
 - Request timing middleware: logs each request and returns its duration in the `X-Process-Time-Ms` header.
-- Package layout from the target structure (`api`, `core`, `agents`, `orchestration`, `knowledge`, `memory`, `tools`, `integrations`, `security`, `observability`). Packages for later phases are documented placeholders with no functionality.
+- Package layout from the target structure (`api`, `core`, `agents`, `orchestration`, `knowledge`, `memory`, `tools`, `integrations`, `security`, `observability`). `tools`, `integrations` and `security` are documented placeholders for later phases, with no functionality.
 - Smoke tests with `pytest` for the health endpoint, settings and package layout.
 - Model provider abstraction (`app/core/llm/`): `LLMProvider` interface, Ollama and OpenAI (Chat Completions) adapters, model selection by `<provider>/<model>`, ordered fallback on outages, timeouts, rate limits and auth errors, and per-call logging of model, latency and token counts. It is not exposed through an HTTP endpoint yet.
 
@@ -260,6 +260,21 @@ flowchart TB
 - HTTP access to runs (`POST /api/v1/runs`, `GET /api/v1/runs`, `GET /api/v1/runs/{id}`): runs start in the background and are polled. **Off by default.** When enabled it requires a shared API key and caps the runs in flight; it is not user authentication (Phase 5), and every run spends LLM tokens.
 - Tests mock the LLM, HTTP and DNS and make no network calls.
 
+### Knowledge and memory (`backend/app/knowledge/`, `backend/app/memory/`)
+
+- Document ingestion of PDFs: upload (`POST /api/v1/knowledge/documents`, raw PDF body with size limit), background processing with status (`processing`, `ready`, `failed` with the reason), list, read and delete. Other formats are not supported yet.
+- PDF text extraction page by page (pypdf), with page and size limits. Password-protected PDFs are refused; scanned PDFs without a text layer fail with a clear reason (OCR is not implemented).
+- Document chunking: chunks of `KNOWLEDGE_CHUNK_SIZE` characters with overlap, split at paragraph, line, sentence or word boundaries, never across pages.
+- Embeddings in the model layer: `EmbeddingProvider` interface implemented by the Ollama (`/api/embed`) and OpenAI (`/embeddings`) adapters, `EMBEDDING_MODEL` selection and batching. No fallback between embedding models, because their vectors are not comparable.
+- Qdrant integration over its REST API: one collection, cosine distance, a tenant index (`is_tenant`), batched upserts, filtered search and delete. Changing the embedding model never mixes vectors: searches filter on the model stored with each vector.
+- RAG retrieval: `POST /api/v1/knowledge/search` returns the passages a query retrieves, and the Researcher agent searches the run's tenant's documents before answering.
+- Document citations: agents cite passages as `[S1]`; each run returns the cited passages with document, page and excerpt (`run.citations`). Labels are kept consistent across all agents of a run, the Reviewer checks cited claims against the cited passages, and the Guardian also checks cited passages for credentials.
+- Conversation memory: `/api/v1/conversations`; a run started with a `conversation_id` gives the planner and agents the conversation's recent messages, and a completed run adds its objective and result (with citations).
+- Task memory: with `MEMORY_ENABLED`, runs, their tasks, outputs, citations and token usage are kept in SQLite and survive restarts; runs interrupted by a restart are marked failed.
+- Tenant-aware knowledge isolation: every document, chunk, conversation and run belongs to the tenant named in `X-Tenant-ID`, and every read, search and delete is scoped to it (Qdrant filter, checked again on results, SQLite queries). Another tenant's data answers `404`. The tenant is not yet bound to an authenticated user (Phase 5).
+- Both are **off by default** (`MEMORY_ENABLED`, `KNOWLEDGE_ENABLED`) and use the runs API key. SQLite is the persistence layer (`SQLITE_PATH`).
+- Tests mock LLMs and embeddings; an integration test runs against a real Qdrant in CI.
+
 ### Control Center (`frontend/`)
 
 - Next.js + React + TypeScript + TailwindCSS app.
@@ -271,12 +286,12 @@ flowchart TB
 ### Infrastructure and CI
 
 - Dockerfiles for the backend and the Control Center (non-root, with health checks).
-- Docker Compose stack in `infrastructure/compose/`: backend, Control Center, Qdrant, Postgres, and Ollama as an opt-in profile.
+- Docker Compose stack in `infrastructure/compose/`: backend (with a volume for its SQLite data), Control Center, Qdrant, Postgres, and Ollama as an opt-in profile.
 - GitHub Actions workflow: backend lint (ruff) and tests (pytest, Python 3.11 and 3.12), frontend lint, typecheck, tests and build, compose validation and image builds.
 
 ### Not implemented yet
 
-User authentication for the runs API, JavaScript rendering in the Browser agent, memory, retrieval, tool registry, sandboxed code execution, authentication, rate limiting, the API gateway and the WebSocket interface are **planned**, not implemented. See the [Roadmap](#roadmap).
+User authentication and binding tenants to users, JavaScript rendering in the Browser agent, document formats other than PDF, OCR, Graph RAG, episodic memory, the tool registry, sandboxed code execution, rate limiting, the API gateway and the WebSocket interface are **planned**, not implemented. See the [Roadmap](#roadmap).
 
 ## Tech Stack
 
@@ -292,7 +307,7 @@ User authentication for the runs API, JavaScript rendering in the Browser agent,
 | Code Isolation | gVisor | Isolated code execution environment |
 | Infrastructure | Docker, Docker Compose | Reproducible deployment |
 
-> This table describes the target stack. In use today: Python 3.11+, FastAPI, Pydantic and pytest in `backend/`. Everything else is planned or exists only in prototypes. Technology choices will evolve as implementation and performance requirements become clearer. Planned additions include SQLite as an initial persistence layer, Ollama for local model execution, and an optional Go gateway.
+> This table describes the target stack. In use today: Python 3.11+, FastAPI, Pydantic, pypdf and pytest in `backend/`, Qdrant for document vectors, SQLite as the initial persistence layer, Ollama or OpenAI for models and embeddings, and Next.js for the Control Center. Everything else is planned or exists only in prototypes. Technology choices will evolve as implementation and performance requirements become clearer. Planned additions include PostgreSQL persistence and an optional Go gateway.
 
 ## Initial Use Case: Document Intelligence
 
@@ -312,7 +327,7 @@ This initial use case provides a concrete environment for developing and testing
 
 ## Quick Start
 
-What runs today: the FastAPI backend (`/health` and the model provider abstraction) and the Control Center, a status page that shows the backend health. The fastest way to start both is Docker Compose; you can also run each part by hand.
+What runs today: the FastAPI backend (`/health`, and when enabled the agent runtime, document knowledge and memory APIs) and the Control Center, a status page that shows the backend health. The fastest way to start both is Docker Compose; you can also run each part by hand.
 
 ### Prerequisites
 
@@ -338,7 +353,7 @@ docker compose -f infrastructure/compose/docker-compose.yml ps
 |---|---|
 | Control Center | <http://localhost:3000> |
 | Backend | <http://localhost:8000/health>, docs at <http://localhost:8000/docs> |
-| Qdrant | <http://localhost:6333> (started, not used by the backend yet) |
+| Qdrant | <http://localhost:6333> (used by the backend when `KNOWLEDGE_ENABLED=true`) |
 | Postgres | `localhost:5432` (started, not used by the backend yet) |
 
 To run local models, add the Ollama service with `--profile ollama` and pull a model:
@@ -421,6 +436,23 @@ The same checks run in CI on every pull request and on pushes to `main` (`.githu
 
 See [`backend/README.md`](backend/README.md) and [`frontend/README.md`](frontend/README.md) for details.
 
+### 5. Optional: ask questions about a PDF
+
+With the compose stack and the `ollama` profile running, pull a chat model and the embedding model, then enable the runs API, memory and knowledge in `infrastructure/compose/.env` (`RUNS_API_ENABLED=true`, `RUNS_API_KEY=<32+ characters>`, `MEMORY_ENABLED=true`, `KNOWLEDGE_ENABLED=true`) and restart the backend:
+
+```bash
+docker compose -f infrastructure/compose/docker-compose.yml exec ollama ollama pull llama3.1
+docker compose -f infrastructure/compose/docker-compose.yml exec ollama ollama pull nomic-embed-text
+
+H=(-H "X-API-Key: $RUNS_API_KEY" -H "X-Tenant-ID: acme")
+curl -X POST "localhost:8000/api/v1/knowledge/documents?filename=notice.pdf" "${H[@]}" \
+  -H "Content-Type: application/pdf" --data-binary @notice.pdf        # 202, poll until "ready"
+curl -X POST localhost:8000/api/v1/runs "${H[@]}" -H 'content-type: application/json' \
+  -d '{"objective": "What is the submission deadline?"}'             # poll GET /api/v1/runs/<id>
+```
+
+The finished run's `output` cites passages as `[S1]`, and `citations` gives the document, page and text of each. See [`backend/README.md`](backend/README.md#knowledge-and-memory-appknowledge-appmemory) for conversations and the other endpoints.
+
 ## Environment Variables
 
 Used by the backend today:
@@ -455,6 +487,24 @@ Agent runtime (read when the runs API is enabled, or by code that calls the `fro
 | `RUNS_API_KEY` | Shared key for `X-API-Key`, at least 32 characters; required when enabled | none |
 | `RUNS_API_MAX_ACTIVE` | Most runs in flight through the API | `10` |
 
+Knowledge and memory (Phase 3; both need `RUNS_API_ENABLED` and use its key):
+
+| Variable | Purpose | Default |
+|---|---|---|
+| `MEMORY_ENABLED` | Conversations API and runs kept in SQLite (task memory) | `false` |
+| `KNOWLEDGE_ENABLED` | Documents and search API, document retrieval for the Researcher | `false` |
+| `SQLITE_PATH` | SQLite file for documents registry, conversations and runs | `data/koreai.db` |
+| `MEMORY_HISTORY_MESSAGES` / `MEMORY_HISTORY_MAX_CHARS` | Conversation messages given to a run / their character budget | `10` / `12000` |
+| `QDRANT_URL` | Qdrant connection | `http://localhost:6333` |
+| `QDRANT_API_KEY` | Qdrant API key, if the server requires one | none |
+| `QDRANT_COLLECTION` | Collection shared by all tenants | `koreai_chunks` |
+| `EMBEDDING_MODEL` | Embedding model, as `<provider>/<model>` | `ollama/nomic-embed-text` |
+| `EMBEDDING_BATCH_SIZE` | Texts per embedding request | `32` |
+| `KNOWLEDGE_CHUNK_SIZE` / `KNOWLEDGE_CHUNK_OVERLAP` | Chunk length / overlap, in characters | `1000` / `150` |
+| `KNOWLEDGE_MAX_UPLOAD_BYTES` / `KNOWLEDGE_MAX_PAGES` / `KNOWLEDGE_MAX_CHUNKS` | Limits per document | `20971520` / `500` / `5000` |
+| `KNOWLEDGE_MAX_ACTIVE_INGESTIONS` | Documents processed at the same time | `2` |
+| `KNOWLEDGE_TOP_K` / `KNOWLEDGE_MIN_SCORE` | Passages retrieved per query / lowest score kept | `5` / none |
+
 Used by the Control Center (`frontend/`):
 
 | Variable | Purpose | Default |
@@ -469,7 +519,6 @@ Planned (not read by any code yet):
 | `GOOGLE_API_KEY` | Google provider credentials | None |
 | `DATABASE_URL` | Database connection | Local development configuration |
 | `REDIS_URL` | Redis connection | `redis://localhost:6379` |
-| `QDRANT_URL` | Qdrant connection | `http://localhost:6333` |
 | `SANDBOX_ENABLED` | Enable sandbox execution | `true` |
 
 **Security note:** development credentials and default database passwords must never be reused in production. Configure secrets, database access, network restrictions, and sandbox isolation according to the deployment environment.
@@ -502,14 +551,14 @@ KoreAI is being developed incrementally. The following capabilities are planned 
 
 ### Phase 3 — Knowledge and Memory
 
-- [ ] Implement document ingestion.
-- [ ] Implement PDF text extraction.
-- [ ] Implement document chunking.
-- [ ] Integrate Qdrant.
-- [ ] Implement RAG retrieval.
-- [ ] Add document citations.
-- [ ] Implement conversation and task memory.
-- [ ] Add tenant-aware knowledge isolation.
+- [x] Implement document ingestion (PDF).
+- [x] Implement PDF text extraction (text layer; no OCR).
+- [x] Implement document chunking.
+- [x] Integrate Qdrant.
+- [x] Implement RAG retrieval.
+- [x] Add document citations (document, page and excerpt; checked by the Reviewer).
+- [x] Implement conversation and task memory (SQLite).
+- [x] Add tenant-aware knowledge isolation (data scoped by tenant; tenants are not yet bound to authenticated users).
 - [ ] Graph RAG and relationship-aware retrieval.
 - [ ] Episodic memory for long-term contextual recall.
 
@@ -559,9 +608,9 @@ The current repository organization:
 
 ```text
 KoreAI/
-├── backend/            # FastAPI backend (FastAPI app, LLM layer, agent runtime; see backend/README.md)
-│   ├── app/            # api, core, observability, agents, orchestration + placeholders for later phases
-│   ├── tests/          # pytest smoke tests
+├── backend/            # FastAPI backend (LLM layer, agent runtime, knowledge, memory; see backend/README.md)
+│   ├── app/            # api, core, agents, orchestration, knowledge, memory, observability + placeholders
+│   ├── tests/          # pytest (LLMs and embeddings mocked; one Qdrant integration test)
 │   └── pyproject.toml
 ├── frontend/           # Control Center (Next.js); /dashboard keeps the earlier prototype
 ├── infrastructure/

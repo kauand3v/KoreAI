@@ -10,7 +10,7 @@ from pydantic import ValidationError
 
 from app.agents import AgentRegistry, AgentTask, GuardianAgent, GuardianPolicy, ReviewerAgent
 from app.core.config import Settings
-from app.main import create_app
+from app.main import Services, create_app
 from app.orchestration import OrchestrationSettings, Orchestrator, Planner
 from tests.runtime.conftest import FakeAgent, ScriptedClient
 
@@ -25,7 +25,7 @@ def api_settings(**overrides) -> Settings:
 
 
 def make_client(agents, settings=None, closed=None, reviews=(APPROVED,) * 10):
-    def factory():
+    def factory(_settings):
         orch = Orchestrator(
             AgentRegistry(agents),
             Planner(ScriptedClient()),
@@ -39,9 +39,9 @@ def make_client(agents, settings=None, closed=None, reviews=(APPROVED,) * 10):
             if closed is not None:
                 closed.append(orch)
 
-        return orch, close
+        return Services(orchestrator=orch, close=close)
 
-    return TestClient(create_app(settings or api_settings(), orchestrator_factory=factory))
+    return TestClient(create_app(settings or api_settings(), services_factory=factory))
 
 
 def wait_for(client, run_id, statuses=("completed", "failed"), timeout=2.0):

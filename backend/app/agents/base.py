@@ -9,11 +9,12 @@ LLM-backed agents, scripted agents in tests and future specialised agents
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import Protocol
+from typing import Literal, Protocol
 
 from pydantic import BaseModel, Field
 
 from app.core.llm import ChatRequest, ChatResponse, ModelRef, Usage
+from app.knowledge.citations import Citation
 
 
 class ChatClient(Protocol):
@@ -31,6 +32,15 @@ class TaskInput(BaseModel):
     agent: str
     instruction: str
     output: str
+    #: Sources cited in ``output``, with run-wide labels.
+    citations: list[Citation] = Field(default_factory=list)
+
+
+class HistoryMessage(BaseModel):
+    """One earlier message of the conversation a run belongs to."""
+
+    role: Literal["user", "assistant"]
+    content: str
 
 
 class AgentTask(BaseModel):
@@ -40,6 +50,10 @@ class AgentTask(BaseModel):
     objective: str = Field(description="The user's overall objective.")
     instruction: str = Field(description="What this agent must do for the objective.")
     inputs: list[TaskInput] = Field(default_factory=list)
+    #: Tenant whose documents the agent may search; ``None``: no documents.
+    tenant_id: str | None = None
+    #: Earlier messages of the conversation, oldest first (conversation memory).
+    history: list[HistoryMessage] = Field(default_factory=list)
 
 
 class AgentResult(BaseModel):
@@ -48,6 +62,8 @@ class AgentResult(BaseModel):
     output: str
     model: str | None = None
     usage: Usage = Field(default_factory=Usage)
+    #: Passages the output cites, with the labels the agent was given.
+    citations: list[Citation] = Field(default_factory=list)
 
 
 class AgentError(Exception):

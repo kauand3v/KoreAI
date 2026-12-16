@@ -6,18 +6,20 @@ which already mapped Ollama's native response to an OpenAI-style contract.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 
 import httpx
 
 from ..base import HTTPProvider
+from ..embeddings import EmbeddingProvider, EmbeddingResponse, check_vectors
 from ..errors import ProviderResponseError
 from ..types import ChatRequest, ChatResponse, Usage
 
 DEFAULT_OLLAMA_URL = "http://localhost:11434"
 
 
-class OllamaProvider(HTTPProvider):
+class OllamaProvider(HTTPProvider, EmbeddingProvider):
     name = "ollama"
 
     def __init__(
@@ -58,4 +60,14 @@ class OllamaProvider(HTTPProvider):
                 completion_tokens=data.get("eval_count") or 0,
             ),
             finish_reason=data.get("done_reason"),
+        )
+
+    async def embed(self, texts: Sequence[str], model: str) -> EmbeddingResponse:
+        # /api/embed takes a batch of inputs and returns one vector per input.
+        data = await self._post_json("/api/embed", {"model": model, "input": list(texts)})
+        return EmbeddingResponse(
+            vectors=check_vectors(self.name, data.get("embeddings"), len(texts)),
+            provider=self.name,
+            model=data.get("model") or model,
+            usage=Usage(prompt_tokens=data.get("prompt_eval_count") or 0),
         )

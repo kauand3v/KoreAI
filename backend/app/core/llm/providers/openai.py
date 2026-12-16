@@ -5,18 +5,20 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 
 import httpx
 
 from ..base import HTTPProvider
+from ..embeddings import EmbeddingProvider, EmbeddingResponse, check_vectors
 from ..errors import ConfigurationError, ProviderResponseError
 from ..types import ChatRequest, ChatResponse, Usage
 
 DEFAULT_OPENAI_URL = "https://api.openai.com/v1"
 
 
-class OpenAIProvider(HTTPProvider):
+class OpenAIProvider(HTTPProvider, EmbeddingProvider):
     name = "openai"
 
     def __init__(
@@ -66,4 +68,22 @@ class OpenAIProvider(HTTPProvider):
                 completion_tokens=usage.get("completion_tokens") or 0,
             ),
             finish_reason=choice.get("finish_reason"),
+        )
+
+    async def embed(self, texts: Sequence[str], model: str) -> EmbeddingResponse:
+        data = await self._post_json("/embeddings", {"model": model, "input": list(texts)})
+        items = data.get("data")
+        if not isinstance(items, list) or not all(isinstance(i, dict) for i in items):
+            raise ProviderResponseError(self.name, "response has no data list")
+        try:
+            # Each item carries its input position; do not rely on list order.
+            vectors = [i["embedding"] for i in sorted(items, key=lambda i: i["index"])]
+        except (KeyError, TypeError) as exc:
+            raise ProviderResponseError(self.name, "data items need index and embedding") from exc
+        usage = data.get("usage") or {}
+        return EmbeddingResponse(
+            vectors=check_vectors(self.name, vectors, len(texts)),
+            provider=self.name,
+            model=data.get("model") or model,
+            usage=Usage(prompt_tokens=usage.get("prompt_tokens") or 0),
         )

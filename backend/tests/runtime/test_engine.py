@@ -299,7 +299,7 @@ def test_concurrent_runs_keep_their_own_planning_usage():
     from app.core.llm import Usage
 
     class SlowPlanner(Planner):
-        async def plan(self, objective, agents, *, max_tasks):
+        async def plan(self, objective, agents, *, max_tasks, history=()):
             await asyncio.sleep(0.01 if objective == "first" else 0)
             tokens = 100 if objective == "first" else 1
             return Plan.single("analyst", objective), Usage(prompt_tokens=tokens)
@@ -402,7 +402,7 @@ def test_cancellation_waits_for_every_worker_before_finalising():
 
 def test_unexpected_error_outside_tasks_fails_the_run_and_propagates():
     class BrokenReviewer(ReviewerAgent):
-        async def review(self, objective, result):
+        async def review(self, objective, result, sources=()):
             raise RuntimeError("bug")
 
     orch = Orchestrator(

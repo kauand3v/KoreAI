@@ -1,6 +1,6 @@
 # Infrastructure
 
-Local development stack for KoreAI (Phase 1 — Foundation).
+Local development stack for KoreAI (Phases 1 to 3).
 
 ## What is here
 
@@ -10,7 +10,7 @@ Local development stack for KoreAI (Phase 1 — Foundation).
 | `compose/.env.example` | Optional overrides for ports and backend settings. |
 | `../backend/Dockerfile` | FastAPI image (`uvicorn app.main:app`, port 8000, non-root, healthcheck on `/health`). |
 | `../frontend/Dockerfile` | Next.js standalone image (port 3000, non-root). |
-| `../.github/workflows/ci.yml` | CI: backend lint + tests, frontend lint/typecheck/test/build, compose validation and image builds. |
+| `../.github/workflows/ci.yml` | CI: backend lint + tests (with a Qdrant service for the integration test), frontend lint/typecheck/test/build, compose validation and image builds. |
 
 ## Run the stack
 
@@ -26,7 +26,7 @@ docker compose -f infrastructure/compose/docker-compose.yml ps
 | --- | --- | --- |
 | backend | http://localhost:8000/health | FastAPI |
 | frontend | http://localhost:3000 | Control Center; its server calls the backend at `API_URL=http://backend:8000` |
-| qdrant | http://localhost:6333 | Vector database, not used by the backend yet (Phase 3) |
+| qdrant | http://localhost:6333 | Vector database for document chunks, used when `KNOWLEDGE_ENABLED=true` |
 | postgres | localhost:5432 | Relational database, not used by the backend yet |
 
 Local models through Ollama are opt-in:
@@ -35,6 +35,15 @@ Local models through Ollama are opt-in:
 docker compose -f infrastructure/compose/docker-compose.yml --profile ollama up -d
 docker compose -f infrastructure/compose/docker-compose.yml exec ollama ollama pull llama3.1
 ```
+
+Knowledge also needs an embedding model; with Ollama:
+
+```bash
+docker compose -f infrastructure/compose/docker-compose.yml exec ollama ollama pull nomic-embed-text
+```
+
+The backend keeps its SQLite file (documents registry, conversations, runs)
+in the `backend_data` volume at `/data/koreai.db`.
 
 Stop the stack with `down`, or `down -v` to also delete the volumes.
 
