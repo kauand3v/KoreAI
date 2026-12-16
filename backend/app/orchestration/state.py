@@ -94,9 +94,11 @@ class TaskState(BaseModel):
         self.output, self.model, self.usage = output, model, usage
         self.finished_at = _now()
 
-    def fail(self, error: str) -> None:
+    def fail(self, error: str, *, usage: Usage | None = None) -> None:
         self._move(TaskStatus.FAILED)
         self.error = error
+        if usage is not None:
+            self.usage = usage
         self.finished_at = _now()
 
     def skip(self, reason: str) -> None:
@@ -116,6 +118,8 @@ class Run(BaseModel):
     output: str | None = None
     error: str | None = None
     review: Review | None = None
+    #: Tokens spent on the review, also when it failed to produce a verdict.
+    review_usage: Usage = Field(default_factory=Usage)
     planning_usage: Usage = Field(default_factory=Usage)
     created_at: datetime = Field(default_factory=_now)
     finished_at: datetime | None = None
@@ -129,9 +133,7 @@ class Run(BaseModel):
     @property
     def usage(self) -> Usage:
         """Tokens used by planning, every task and the review."""
-        parts = [self.planning_usage, *(t.usage for t in self.tasks)]
-        if self.review is not None:
-            parts.append(self.review.usage)
+        parts = [self.planning_usage, *(t.usage for t in self.tasks), self.review_usage]
         return Usage(
             prompt_tokens=sum(u.prompt_tokens for u in parts),
             completion_tokens=sum(u.completion_tokens for u in parts),
@@ -166,16 +168,19 @@ class Run(BaseModel):
             self.output = output
         self.finished_at = _now()
 
-    def cancel(self) -> None:
-        """Mark an unfinished run and its unfinished tasks as cancelled (failed)."""
+    def abort(self, reason: str) -> None:
+        """Fail an unfinished run and its unfinished tasks with ``reason``.
+
+        Does nothing on a run that already finished.
+        """
         if self.status in (RunStatus.COMPLETED, RunStatus.FAILED):
             return
         for task in self.tasks:
             if task.status is TaskStatus.RUNNING:
-                task.fail("cancelled")
+                task.fail(reason)
             elif task.status is TaskStatus.PENDING:
-                task.skip("cancelled")
-        self.fail("cancelled")
+                task.skip(reason)
+        self.fail(reason)
 
 
 class InMemoryRunStore:

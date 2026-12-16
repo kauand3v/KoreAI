@@ -60,6 +60,7 @@ def test_run_lifecycle_and_usage_totals():
     )
     run.start_review()
     run.review = Review(verdict=ReviewVerdict(approved=True), usage=Usage(prompt_tokens=2))
+    run.review_usage = run.review.usage
     run.complete("out")
 
     assert run.status is RunStatus.COMPLETED
@@ -95,7 +96,7 @@ def test_store_lists_recent_first_and_evicts_oldest():
         InMemoryRunStore(max_runs=0)
 
 
-def test_cancel_finishes_unfinished_work_and_ignores_finished_runs():
+def test_abort_finishes_unfinished_work_and_ignores_finished_runs():
     run = Run(objective="o")
     run.start(
         Plan(
@@ -107,9 +108,10 @@ def test_cancel_finishes_unfinished_work_and_ignores_finished_runs():
     )
     run.task("a").start()
 
-    run.cancel()
+    run.abort("cancelled")
 
     assert run.status is RunStatus.FAILED and run.error == "cancelled"
     assert run.task("a").status is TaskStatus.FAILED
     assert run.task("b").status is TaskStatus.SKIPPED
-    run.cancel()  # already finished: no error
+    run.abort("again")  # already finished: no change
+    assert run.error == "cancelled"

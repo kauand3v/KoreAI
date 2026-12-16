@@ -55,17 +55,28 @@ class Orchestrator:
         self.settings = settings or OrchestrationSettings()
         self.reviewer = reviewer if self.settings.review_results else None
         self.store = store or InMemoryRunStore()
-        # One semaphore per orchestrator, so MAX_PARALLEL_AGENTS bounds the
-        # tasks of all runs in flight, not of each run separately.
-        self._slots = asyncio.Semaphore(self.settings.max_parallel_agents)
+        # MAX_PARALLEL_AGENTS bounds the tasks of all runs in flight on this
+        # orchestrator, not of each run separately. asyncio primitives belong
+        # to one event loop, so the semaphore is recreated if the loop changes
+        # (e.g. successive asyncio.run() calls).
+        self._slots: asyncio.Semaphore | None = None
+        self._slots_loop: asyncio.AbstractEventLoop | None = None
+
+    def _semaphore(self) -> asyncio.Semaphore:
+        loop = asyncio.get_running_loop()
+        if self._slots is None or self._slots_loop is not loop:
+            self._slots = asyncio.Semaphore(self.settings.max_parallel_agents)
+            self._slots_loop = loop
+        return self._slots
 
     async def run(self, objective: str, *, agent: str | None = None) -> Run:
         """Execute ``objective`` and return the finished run.
 
         Errors from planning, agents or the review are recorded on the run
-        (``status == "failed"``), not raised. If the call is cancelled, the
-        stored run and its unfinished tasks are marked failed before the
-        cancellation propagates.
+        (``status == "failed"``), not raised. If the call is cancelled, or an
+        unexpected error escapes, every task worker has stopped and the stored
+        run and its unfinished tasks are marked failed before the exception
+        propagates, so no run is left in an active state.
         """
         objective = objective.strip()
         if not objective:
@@ -76,8 +87,12 @@ class Orchestrator:
         try:
             return await self._drive(run, agent)
         except asyncio.CancelledError:
-            run.cancel()
+            run.abort("cancelled")
             logger.warning("run cancelled run_id=%s", run.id)
+            raise
+        except Exception as exc:
+            run.abort(f"internal error: {type(exc).__name__}")
+            logger.exception("run crashed run_id=%s", run.id)
             raise
 
     async def _drive(self, run: Run, agent: str | None) -> Run:
@@ -108,7 +123,9 @@ class Orchestrator:
             run.start_review()
             try:
                 run.review = await self.reviewer.review(objective, output)
+                run.review_usage = run.review.usage
             except AgentError as exc:
+                run.review_usage = exc.usage
                 run.fail(f"review failed: {exc}", output=output)
                 logger.warning("run failed run_id=%s stage=review error=%s", run.id, exc)
                 return run
@@ -137,6 +154,7 @@ class Orchestrator:
 
     async def _execute(self, run: Run) -> None:
         done = {task.id: asyncio.Event() for task in run.tasks}
+        slots = self._semaphore()
 
         async def execute(state: TaskState) -> None:
             try:
@@ -148,12 +166,26 @@ class Orchestrator:
                 if blocked:
                     state.skip(f"dependencies did not succeed: {', '.join(blocked)}")
                     return
-                async with self._slots:
+                async with slots:
                     await self._run_task(run, state)
             finally:
                 done[state.id].set()
 
-        await asyncio.gather(*(execute(state) for state in run.tasks))
+        workers = [asyncio.create_task(execute(state)) for state in run.tasks]
+        try:
+            await asyncio.gather(*workers)
+        except BaseException:
+            # gather() does not stop the other workers when one raises or when
+            # it is cancelled: stop and await them all before the caller
+            # finalises the run.
+            for worker in workers:
+                # Cancelling twice would interrupt a worker's own cleanup
+                # (wait_for waiting for the agent to stop), so skip workers
+                # gather() already cancelled.
+                if not worker.done() and not worker.cancelling():
+                    worker.cancel()
+            await asyncio.gather(*workers, return_exceptions=True)
+            raise
 
     async def _run_task(self, run: Run, state: TaskState) -> None:
         agent = self.agents.get(state.agent)
@@ -179,7 +211,7 @@ class Orchestrator:
         except TimeoutError:
             state.fail(f"timed out after {timeout:g}s")
         except AgentError as exc:
-            state.fail(str(exc))
+            state.fail(str(exc), usage=exc.usage)
         except Exception as exc:
             # A bug in an agent must not leave the run stuck in "running".
             logger.exception("task crashed run_id=%s task=%s", run.id, state.id)

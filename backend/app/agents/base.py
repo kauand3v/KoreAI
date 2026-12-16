@@ -51,10 +51,14 @@ class AgentResult(BaseModel):
 
 
 class AgentError(Exception):
-    """An agent could not complete its task."""
+    """An agent could not complete its task.
 
-    def __init__(self, agent: str, message: str):
+    ``usage`` holds tokens already spent, e.g. on an answer that was unusable.
+    """
+
+    def __init__(self, agent: str, message: str, *, usage: Usage | None = None):
         self.agent = agent
+        self.usage = usage or Usage()
         super().__init__(f"[{agent}] {message}")
 
 

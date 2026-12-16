@@ -346,3 +346,91 @@ def test_cancelled_run_is_marked_failed_in_the_store():
     assert run.error == "cancelled"
     assert run.task("a").status is TaskStatus.FAILED
     assert run.task("c").status is TaskStatus.SKIPPED
+
+
+def test_orchestrator_can_be_reused_across_event_loops():
+    orch = orchestrator(
+        [FakeAgent("analyst", sleeping(0.001, "x"))],
+        review_results=False,
+        max_parallel_agents=1,
+        planner_replies=[plan_json(("a", "analyst", []), ("b", "analyst", []))] * 2,
+    )
+
+    first = asyncio.run(orch.run("o"))
+    second = asyncio.run(orch.run("o"))
+
+    assert first.status is RunStatus.COMPLETED
+    assert second.status is RunStatus.COMPLETED, second.error
+
+
+def test_cancellation_waits_for_every_worker_before_finalising():
+    started = asyncio.Event()
+
+    async def stubborn(task: AgentTask) -> str:
+        started.set()
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            await asyncio.sleep(0.01)  # still finishing after the cancel
+            raise
+        return "never"
+
+    async def hang(task: AgentTask) -> str:
+        await asyncio.sleep(10)
+        return "never"
+
+    orch = orchestrator(
+        [FakeAgent("analyst", stubborn), FakeAgent("creative", hang)],
+        planner_replies=[plan_json(("a", "analyst", []), ("c", "creative", []))],
+    )
+
+    async def main():
+        job = asyncio.create_task(orch.run("o"))
+        await started.wait()
+        job.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await job
+        # Nothing is still running in the background.
+        assert [t for t in asyncio.all_tasks() if t is not asyncio.current_task()] == []
+
+    asyncio.run(main())
+
+    (run,) = orch.store.list()
+    assert run.status is RunStatus.FAILED and run.error == "cancelled"
+    assert {t.status for t in run.tasks} == {TaskStatus.FAILED}
+
+
+def test_unexpected_error_outside_tasks_fails_the_run_and_propagates():
+    class BrokenReviewer(ReviewerAgent):
+        async def review(self, objective, result):
+            raise RuntimeError("bug")
+
+    orch = Orchestrator(
+        AgentRegistry([FakeAgent("analyst")]),
+        Planner(ScriptedClient()),
+        reviewer=BrokenReviewer(ScriptedClient()),
+    )
+
+    with pytest.raises(RuntimeError):
+        asyncio.run(orch.run("o", agent="analyst"))
+
+    (run,) = orch.store.list()
+    assert run.status is RunStatus.FAILED
+    assert run.error == "internal error: RuntimeError"
+
+
+def test_tokens_of_unusable_answers_are_counted():
+    from app.agents import LLMAgent
+
+    orch = Orchestrator(
+        AgentRegistry([LLMAgent("analyst", "d", "S", ScriptedClient(["  "]))]),
+        Planner(ScriptedClient()),
+    )
+    run = asyncio.run(orch.run("o", agent="analyst"))
+    assert run.task("task-1").status is TaskStatus.FAILED
+    assert run.usage.total_tokens == 15
+
+    orch = orchestrator([FakeAgent("analyst")], review_replies=["no verdict"])
+    run = asyncio.run(orch.run("o", agent="analyst"))
+    assert run.status is RunStatus.FAILED
+    assert run.usage.total_tokens == 3 + 15  # task + failed review

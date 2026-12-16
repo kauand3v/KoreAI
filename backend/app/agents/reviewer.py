@@ -79,7 +79,7 @@ class ReviewerAgent:
         try:
             verdict = parse_json_object(response.content, ReviewVerdict)
         except StructuredOutputError as exc:
-            raise AgentError(self.name, f"invalid verdict: {exc}") from exc
+            raise AgentError(self.name, f"invalid verdict: {exc}", usage=response.usage) from exc
         return Review(
             verdict=verdict,
             model=f"{response.provider}/{response.model}",

@@ -55,7 +55,7 @@ class LLMAgent(Agent):
         except LLMError as exc:
             raise AgentError(self.name, f"LLM call failed: {exc}") from exc
         if not response.content.strip():
-            raise AgentError(self.name, "LLM returned an empty answer")
+            raise AgentError(self.name, "LLM returned an empty answer", usage=response.usage)
         return AgentResult(
             task_id=task.task_id,
             agent=self.name,
