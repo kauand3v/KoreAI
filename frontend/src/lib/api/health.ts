@@ -68,6 +68,8 @@ export async function checkBackendHealth(
     const latencyMs = elapsed();
 
     if (!res.ok) {
+      // Release the connection instead of leaving an unread body open.
+      await res.body?.cancel().catch(() => {});
       return {
         reachable: false,
         healthy: false,
@@ -80,7 +82,9 @@ export async function checkBackendHealth(
     let body: unknown;
     try {
       body = await res.json();
-    } catch {
+    } catch (err) {
+      // A body that stalls past the timeout is a timeout, not bad JSON.
+      if (controller.signal.aborted) throw err;
       return {
         reachable: false,
         healthy: false,

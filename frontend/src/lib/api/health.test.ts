@@ -79,4 +79,31 @@ describe("checkBackendHealth", () => {
       error: "Backend did not respond within 10 ms",
     });
   });
+
+  it("cancels the body of an HTTP error response", async () => {
+    const cancel = vi.fn().mockResolvedValue(undefined);
+    const res = jsonResponse({}, 500);
+    Object.defineProperty(res, "body", { value: { cancel } });
+    const result = await checkBackendHealth("http://api", { fetchImpl: vi.fn().mockResolvedValue(res) });
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(result).toMatchObject({ reachable: false, error: "Backend responded with HTTP 500" });
+  });
+
+  it("reports a body that stalls past the timeout as a timeout", async () => {
+    const fetchImpl = vi.fn(async (_url: string, init?: RequestInit) => {
+      const body = new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('{"status":'));
+          init?.signal?.addEventListener("abort", () => {
+            const err = new Error("aborted");
+            err.name = "AbortError";
+            controller.error(err);
+          });
+        },
+      });
+      return new Response(body, { status: 200 });
+    });
+    const result = await checkBackendHealth("http://api", { fetchImpl, timeoutMs: 20 });
+    expect(result).toMatchObject({ reachable: false, error: "Backend did not respond within 20 ms" });
+  });
 });
