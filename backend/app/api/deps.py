@@ -8,10 +8,15 @@ it is the key's tenant; with the shared key it is the ``X-Tenant-ID`` header.
 A refused request answers ``401`` (no valid key) or ``403`` (a key that
 cannot act for the tenant in ``X-Tenant-ID``), is recorded in the audit log
 as ``auth.failed`` and counted in the metrics.
+
+Every route also declares the permission it needs with :func:`require`
+(see :mod:`app.security.rbac`). A principal whose role lacks it gets ``403``,
+recorded as ``access.denied``.
 """
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Annotated
 
 from fastapi import Depends, Header, HTTPException, Request, status
@@ -21,12 +26,14 @@ from app.core.tenancy import TENANT_ID_PATTERN
 from app.knowledge import KnowledgeService
 from app.memory import ConversationStore
 from app.observability.metrics import Metrics
+from app.observability.usage import UsageMeter
 from app.orchestration import Orchestrator
 from app.security import (
     AuditLog,
     AuditOutcome,
     AuthenticationError,
     Authenticator,
+    Permission,
     Principal,
     TenantMismatchError,
 )
@@ -62,6 +69,10 @@ def get_audit(request: Request) -> AuditLog:
 
 def get_metrics(request: Request) -> Metrics | None:
     return getattr(request.app.state, "metrics", None)
+
+
+def get_usage(request: Request) -> UsageMeter | None:
+    return getattr(request.app.state, "usage", None)
 
 
 def authenticate(
@@ -112,6 +123,36 @@ def authenticate(
 
 
 CurrentPrincipal = Annotated[Principal, Depends(authenticate)]
+
+
+def require(permission: Permission) -> Callable[..., Principal]:
+    """A dependency that lets through principals whose role has ``permission``."""
+
+    def check(request: Request, principal: CurrentPrincipal) -> Principal:
+        if principal.can(permission):
+            return principal
+        metrics = get_metrics(request)
+        if metrics is not None:
+            metrics.auth_failure("forbidden")
+        get_audit(request).record(
+            "access.denied",
+            actor=principal.id,
+            tenant_id=principal.tenant_id,
+            outcome=AuditOutcome.DENIED,
+            details={
+                "permission": permission.value,
+                "role": principal.role.value,
+                "method": request.method,
+                "path": request.url.path,
+            },
+        )
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            f"the {principal.role.value} role does not allow {permission.value}",
+        )
+
+    check.permission = permission  # type: ignore[attr-defined]  # read by tests
+    return check
 
 
 def require_tenant(principal: CurrentPrincipal) -> str:

@@ -80,3 +80,16 @@ def test_adopt_keeps_inherited_citations_that_the_output_reuses():
 def test_unknown_labels_are_not_cited():
     output, cited = CitationRegistry().adopt("Claim [S7].", [citation("S1", "a")])
     assert output == "Claim [S7]." and cited == []
+
+
+def test_registry_keeps_the_labels_of_known_citations():
+    # A resumed run reuses results cited as S1 and S4: their passages keep those
+    # labels, and new passages are labelled after the highest one.
+    registry = CitationRegistry([citation("S1", "a"), citation("S4", "d")])
+
+    output, cited = registry.adopt(
+        "Old [S1]. New [S2].", [citation("S1", "a"), citation("S2", "new")]
+    )
+
+    assert output == "Old [S1]. New [S5]."
+    assert [(c.label, c.chunk_id) for c in cited] == [("S1", "a"), ("S5", "new")]

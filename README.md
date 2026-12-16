@@ -253,11 +253,11 @@ flowchart TB
 - Built-in Researcher, Analyst, Developer and Creative agents. None executes code itself; code runs only through the sandbox tool, when granted (Phase 5, below). Each can use only the tools granted to it (Phase 4, below); agents without a grant have no tools and their prompts say so.
 - Task planning: the Planner asks the LLM for a JSON plan (tasks, agents, dependencies), validates it (known agents, unique ids, no missing or circular dependencies, task limit) and asks once more if it is invalid.
 - Orchestration engine: single-agent execution (one named agent, no planning) and multi-agent execution of a plan, where independent tasks run concurrently up to `MAX_PARALLEL_AGENTS`, each task gets the outputs of the tasks it depends on, and each task has a time limit.
-- Execution state: runs and tasks move through checked status transitions (planning, running, reviewing, completed, failed; pending, running, succeeded, failed, skipped) with timestamps, outputs, errors and token usage, kept in an in-memory store.
+- Execution state: runs and tasks move through checked status transitions (planning, running, reviewing, completed, failed, cancelled; pending, running, succeeded, failed, skipped) with timestamps, outputs, errors and token usage, kept in an in-memory store.
 - Result verification: the Reviewer agent checks the final result against the objective and returns a structured verdict (approved, summary, issues).
 - Guardian agent: rule-based policy and security checks, with no LLM call. It blocks objectives over a length limit or matching operator-defined patterns before any model is called, and drops task outputs that contain credentials or private keys (or blocked patterns) before they are passed to other agents, stored or returned.
 - Browser agent: fetches the web pages named in its task (static HTML and plain text, no JavaScript) and extracts the requested data with the LLM. Off unless `BROWSER_ALLOWED_DOMAINS` lists domains; private and loopback addresses, other ports, non-text content, oversized pages and unchecked redirects are refused.
-- HTTP access to runs (`POST /api/v1/runs`, `GET /api/v1/runs`, `GET /api/v1/runs/{id}`, `GET /api/v1/runs/{id}/trace`): runs start in the background and are polled. **Off by default.** When enabled it requires an API key (Phase 5, below) and caps the runs in flight, overall and per tenant; every run spends LLM tokens.
+- HTTP access to runs (`POST /api/v1/runs`, `GET /api/v1/runs`, `GET /api/v1/runs/{id}`, `GET /api/v1/runs/{id}/trace`, `POST /api/v1/runs/{id}/cancel`, `POST /api/v1/runs/{id}/resume`): runs start in the background and are polled. **Off by default.** When enabled it requires an API key (Phase 5, below) and caps the runs in flight, overall and per tenant; every run spends LLM tokens.
 - Tests mock the LLM, HTTP and DNS and make no network calls.
 
 ### Knowledge and memory (`backend/app/knowledge/`, `backend/app/memory/`)
@@ -290,13 +290,17 @@ flowchart TB
 ### Security and observability (`backend/app/security/`, `backend/app/observability/`)
 
 - Authentication: with `AUTH_MODE=api_keys`, every API key belongs to one tenant, which the requests made with it act for (`X-API-Key` or `Authorization: Bearer`); a header naming another tenant is refused with `403`. Keys are stored hashed, can expire and be revoked, and are managed with `python -m app.security keys create|list|revoke`. The default `shared_key` mode (one `RUNS_API_KEY`, tenant named by the caller) is refused with `ENVIRONMENT=production`.
+- Role-based access control: every key has a role, `viewer` (reads runs, conversations, documents and tools), `member` (also starts, cancels and resumes runs and changes conversations and documents; the default), `approver` (also decides tool approvals) or `admin` (also reads the audit log and usage and cost). Every API route requires a permission; a refusal answers `403` and is audited. Keys made before roles existed, and the shared key, are `admin`.
+- Tenant-level agent and tool permissions: an optional JSON file (`TENANT_PERMISSIONS_PATH`) lists the agents and tools each tenant's runs may use. The planner only sees the tenant's agents, runs naming another agent are refused, and tools outside the tenant's list are refused and hidden from the model. It narrows the per-agent grants of the tools file and never widens them; the file is checked at startup.
 - Tenant isolation: runs, traces, conversations, documents, approvals and audit events are scoped to the authenticated tenant; tools can belong to a tenant (the Slack tools belong to `SLACK_TENANT_ID`) and are refused to, and hidden from, runs of other tenants; Slack approval buttons only show and decide that tenant's requests; `RUNS_MAX_ACTIVE_PER_TENANT` caps one tenant's runs in flight.
 - Secret management: every secret can be read from a file (`<NAME>_FILE`, for Docker or Kubernetes secrets); known secrets and anything that looks like a credential are redacted from logs; a tools file containing a credential is refused; the sandbox gets none of the backend's environment.
 - Execution boundaries: a time limit for a whole run (`RUN_TIMEOUT_SECONDS`) and a token budget (`RUN_MAX_TOKENS`), on top of the task and tool limits; each limit hit is logged, counted and audited.
+- Failure recovery and execution controls: a task whose model providers were all unavailable or rate limited is retried (`AGENT_TASK_RETRIES`, with a growing wait), never once it has run a tool or asked for an approval; a run in progress can be cancelled (`POST /api/v1/runs/{id}/cancel`, it ends `cancelled`); a failed or cancelled run can be resumed (`POST /api/v1/runs/{id}/resume`): a new run with the same plan reuses the tasks that succeeded and runs the others again. Cancels and resumes are audited.
+- Token consumption and cost tracking: every model call (planning, tasks, review, embeddings) is recorded with its tenant, run and task, tokens and cost, priced from `LLM_PRICES` (per million tokens, per model or provider). Each run shows its cost (`run.cost`), `GET /api/v1/usage` sums a tenant's usage by model, day or run, and `/metrics` counts cost per model. Calls of models without a price are counted as unpriced; there are no built-in prices.
 - Audit logging: an append-only log in SQLite (and as JSON log lines) of refused requests, runs created, limits hit, tool calls, approval decisions, document and conversation changes and API key changes, with actor, tenant, outcome and request id, readable per tenant at `GET /api/v1/audit`. Objectives, tool arguments, results and document text are not stored there.
 - Execution traces and metrics: every run records a trace (planning, tasks, each LLM call with provider, model, attempt and tokens, tool calls, document searches, review) at `GET /api/v1/runs/{id}/trace`; with `METRICS_ENABLED`, `GET /metrics` serves Prometheus metrics (requests, runs, tasks, LLM calls and tokens, tool calls, authentication failures, Guardian blocks, limits hit), protected by its own token.
 - Isolated code execution: the `sandbox.run_python` tool runs code written by an agent in a throwaway gVisor (`runsc`) container with no network, a read-only file system, no capabilities and memory, CPU, process and time limits. Agents need a grant to use it, and the host needs Docker with gVisor.
-- Tests use fake clocks, a fake Docker process, SQLite in memory and scripted LLMs; no test needs Docker or calls a model.
+- Tests use fake clocks, a fake Docker process, SQLite in memory and scripted LLMs; no test needs Docker or calls a model. End-to-end tests run the real server under uvicorn with the production wiring, keys created with the CLI, a fake Ollama server and a fake CRM over HTTP (planning, tool call, approval, cost, trace, audit, retry, cancel and resume).
 
 ### Control Center (`frontend/`)
 
@@ -310,11 +314,11 @@ flowchart TB
 
 - Dockerfiles for the backend and the Control Center (non-root, with health checks).
 - Docker Compose stack in `infrastructure/compose/`: backend (with a volume for its SQLite data and a read-only `config/` folder for the tools file), Control Center, Qdrant, Postgres, and Ollama as an opt-in profile.
-- GitHub Actions workflow: backend lint (ruff) and tests (pytest, Python 3.11 and 3.12), frontend lint, typecheck, tests and build, compose validation and image builds.
+- GitHub Actions workflow: backend lint (ruff) and tests (pytest, Python 3.11 and 3.12), frontend lint, typecheck, tests and build, compose validation and image builds, and a smoke test of the compose stack (`infrastructure/compose/smoke-test.sh`: the backend container starts, keys are created with the CLI, and health, authentication and roles are checked over HTTP).
 
 ### Not implemented yet
 
-User accounts and single sign-on, role-based access control, tenant-level tool and agent permissions, cost tracking, JavaScript rendering in the Browser agent, document formats other than PDF, OCR, Graph RAG, episodic memory, database tools, vendor-specific connectors, the marketplace, third-party agent integrations, request rate limiting, the API gateway and the WebSocket interface are **planned**, not implemented. See the [Roadmap](#roadmap).
+User accounts and single sign-on, custom roles (the four roles are fixed), budgets or limits on cost, JavaScript rendering in the Browser agent, document formats other than PDF, OCR, Graph RAG, episodic memory, database tools, vendor-specific connectors, the marketplace, third-party agent integrations, request rate limiting, the API gateway and the WebSocket interface are **planned**, not implemented. See the [Roadmap](#roadmap).
 
 ## Tech Stack
 
@@ -499,12 +503,17 @@ For anything beyond local development, give each tenant its own key instead of t
 
 ```bash
 docker compose -f infrastructure/compose/docker-compose.yml exec backend \
-  python -m app.security keys create --tenant acme --name "crm sync" --expires-in-days 90
+  python -m app.security keys create --tenant acme --name "crm sync" --role member --expires-in-days 90
 
 H=(-H "X-API-Key: <the key>")                                   # the tenant comes from the key
 curl "localhost:8000/api/v1/audit?limit=20" "${H[@]}"           # who did what, for this tenant
 curl localhost:8000/api/v1/runs/<id>/trace "${H[@]}"             # spans of a run
+curl -X POST localhost:8000/api/v1/runs/<id>/cancel "${H[@]}"     # stop a run in progress
+curl -X POST localhost:8000/api/v1/runs/<id>/resume "${H[@]}"     # retry a failed or cancelled run
+curl "localhost:8000/api/v1/usage?group_by=day" "${H[@]}"         # tokens and cost (admin keys)
 ```
+
+Roles are `viewer`, `member` (default), `approver` (decides approvals) and `admin` (audit log, usage). To limit the agents and tools of each tenant, copy `backend/tenants.example.json` to `infrastructure/compose/config/tenants.json` and set `TENANT_PERMISSIONS_PATH=/config/tenants.json`; to track cost, set `LLM_PRICES` (see `.env.example`).
 
 With `METRICS_ENABLED=true` and `METRICS_TOKEN`, Prometheus scrapes `GET /metrics` with `Authorization: Bearer <METRICS_TOKEN>`. See [`backend/README.md`](backend/README.md#security-and-observability-appsecurity-appobservability) for the code sandbox and the other settings.
 
@@ -579,7 +588,10 @@ Security and observability (Phase 5):
 
 | Variable | Purpose | Default |
 |---|---|---|
-| `AUTH_MODE` | `shared_key` (one `RUNS_API_KEY`, tenant named by the caller; refused in production) or `api_keys` (per-tenant keys) | `shared_key` |
+| `AUTH_MODE` | `shared_key` (one `RUNS_API_KEY`, tenant named by the caller; refused in production) or `api_keys` (per-tenant keys with roles) | `shared_key` |
+| `TENANT_PERMISSIONS_PATH` | JSON file with the agents and tools each tenant may use | none (everything allowed) |
+| `LLM_PRICES` / `LLM_PRICE_CURRENCY` | Prices per million tokens by model (`{"openai/gpt-4o-mini": {"input": 0.15, "output": 0.6}}`, `provider/*` allowed) / their currency | none / `USD` |
+| `AGENT_TASK_RETRIES` / `AGENT_TASK_RETRY_BACKOFF_SECONDS` | Extra attempts for a task after a provider outage or rate limit / wait before the first, doubled after | `1` / `2` |
 | `RUNS_MAX_ACTIVE_PER_TENANT` | Most runs in flight for one tenant | none |
 | `RUN_TIMEOUT_SECONDS` / `RUN_MAX_TOKENS` | Time limit / token budget of a whole run | `600` / none |
 | `TRACE_MAX_SPANS` | Most trace spans kept per run | `500` |
@@ -657,18 +669,18 @@ KoreAI is being developed incrementally. The following capabilities are planned 
 
 ### Phase 5 — Security and Observability
 
-- [x] Implement authentication and authorization (per-tenant API keys; no roles yet).
+- [x] Implement authentication and authorization (per-tenant API keys with roles).
 - [x] Implement tenant isolation.
 - [x] Add secure secret management (secret files, log redaction).
 - [x] Add execution boundaries (run time limit and token budget, per-tenant run cap).
 - [x] Implement audit logging.
 - [x] Add execution traces and metrics.
 - [x] Introduce isolated code execution where needed (gVisor sandbox tool).
-- [ ] Role-based access control (RBAC).
-- [ ] Tenant-level tool and agent permissions.
-- [ ] Token consumption and cost tracking.
-- [ ] Expanded automated and end-to-end testing.
-- [ ] Improved failure recovery and execution controls.
+- [x] Role-based access control (RBAC: viewer, member, approver, admin).
+- [x] Tenant-level tool and agent permissions.
+- [x] Token consumption and cost tracking (per call, run and tenant; prices from configuration).
+- [x] Expanded automated and end-to-end testing (real server with fake model and CRM; compose smoke test in CI).
+- [x] Improved failure recovery and execution controls (task retries, cancel and resume runs).
 
 ### Phase 6 — Enterprise Infrastructure
 

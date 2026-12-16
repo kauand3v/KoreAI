@@ -2,6 +2,7 @@
 
 - :mod:`.auth`: authentication (per-user API keys bound to a tenant, or the
   shared key of Phases 2-4) and the tenant boundary used for authorization.
+- :mod:`.rbac`: roles of API keys and the permissions each role grants.
 - :mod:`.api_keys`: API keys, stored hashed in SQLite, managed with the
   command line (:mod:`.cli`, ``python -m app.security keys ...``).
 - :mod:`.secrets`: secrets from environment variables or ``*_FILE`` files,
@@ -22,6 +23,7 @@ from .auth import (
     Principal,
     TenantMismatchError,
 )
+from .rbac import Permission, Role
 from .sandbox import DockerSandbox, SandboxError, SandboxResult, SandboxSettings
 from .secrets import SecretError, read_secret
 
@@ -38,7 +40,9 @@ __all__ = [
     "InMemoryAuditStore",
     "IssuedKey",
     "KeyRejectedError",
+    "Permission",
     "Principal",
+    "Role",
     "SQLiteAuditStore",
     "SandboxError",
     "SandboxResult",

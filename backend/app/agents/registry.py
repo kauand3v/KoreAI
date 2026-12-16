@@ -42,6 +42,19 @@ class AgentRegistry:
     def names(self) -> list[str]:
         return sorted(self._agents)
 
-    def describe(self) -> list[tuple[str, str]]:
-        """``(name, description)`` pairs, sorted by name, for the planner prompt."""
-        return [(name, self._agents[name].description) for name in self.names()]
+    def describe(
+        self, names: Iterable[str] | None = None, *, tenant_id: str | None = None
+    ) -> list[tuple[str, str]]:
+        """``(name, description)`` pairs, sorted by name, for the planner prompt.
+
+        ``names`` limits the agents described; agents that can describe
+        themselves per tenant (``describe_for``) list only the tools runs of
+        ``tenant_id`` may use.
+        """
+        wanted = self.names() if names is None else sorted(set(names) & set(self._agents))
+        pairs = []
+        for name in wanted:
+            agent = self._agents[name]
+            describe_for = getattr(agent, "describe_for", None)
+            pairs.append((name, describe_for(tenant_id) if describe_for else agent.description))
+        return pairs

@@ -3,10 +3,11 @@
 What is measured (all names start with ``koreai_``):
 
 - HTTP: requests by method, route template and status, and their duration.
-- Runs: finished runs by status, their duration and token usage, runs in
-  flight; tasks by agent and status, and their duration.
+- Runs: finished runs by status (``cancelled`` included), their duration
+  and token usage, runs in flight; tasks by agent and status, their
+  duration, and tasks retried after a transient failure.
 - Models: LLM calls by provider, model and outcome (``ok``, ``error``),
-  their latency, and prompt and completion tokens.
+  their latency, and prompt and completion tokens, and their cost (``LLM_PRICES``).
 - Tools: calls by tool and status, and their duration.
 - Security: failed authentications by reason, Guardian blocks by target,
   and runs stopped by an execution limit.
@@ -78,6 +79,18 @@ class Metrics:
             ["provider", "model", "type"],
             registry=r,
         )
+        self.llm_costs = Counter(
+            "koreai_llm_cost",
+            "Cost of model calls with a price (LLM_PRICES), in LLM_PRICE_CURRENCY.",
+            ["provider", "model"],
+            registry=r,
+        )
+        self.task_retries = Counter(
+            "koreai_task_retries",
+            "Agent tasks tried again after a transient failure.",
+            ["agent"],
+            registry=r,
+        )
         self.tool_calls = Counter(
             "koreai_tool_calls", "Tool calls.", ["tool", "status"], registry=r
         )
@@ -129,6 +142,12 @@ class Metrics:
             self.llm_tokens.labels(provider, model, "prompt").inc(prompt_tokens)
         if completion_tokens:
             self.llm_tokens.labels(provider, model, "completion").inc(completion_tokens)
+
+    def llm_cost(self, provider: str, model: str, amount: float) -> None:
+        self.llm_costs.labels(provider, model).inc(amount)
+
+    def task_retried(self, agent: str) -> None:
+        self.task_retries.labels(agent).inc()
 
     def tool_call(self, tool: str, status: str, seconds: float) -> None:
         self.tool_calls.labels(tool, status).inc()

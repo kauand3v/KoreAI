@@ -34,6 +34,8 @@ def run_reply(run: Run) -> str:
             lines.append(
                 f"_Reviewer: not approved. {escape(_cut(run.review.verdict.summary, 300))}_"
             )
+    elif run.status is RunStatus.CANCELLED:
+        lines = [f"Run stopped: {escape(_cut(run.error or 'cancelled', MAX_ERROR_CHARS))}"]
     else:
         lines = [f"Run failed: {escape(_cut(run.error or 'unknown error', MAX_ERROR_CHARS))}"]
     if run.approval_requests:

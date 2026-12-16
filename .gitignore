@@ -22,6 +22,7 @@ out/
 !.env.example
 infrastructure/compose/connectors.env
 infrastructure/compose/config/tools.json
+infrastructure/compose/config/tenants.json
 
 # OS / editors
 .DS_Store

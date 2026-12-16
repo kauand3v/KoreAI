@@ -4,7 +4,9 @@ For each call an agent makes, :class:`ToolExecutor`, in this order:
 
 1. resolves the tool among the tools **granted to that agent** (anything
    else, including a registered tool the agent was not granted, is denied),
-   and refuses a tool that belongs to another tenant than the run's;
+   and refuses a tool the run's tenant may not use: one that belongs to
+   another tenant, or one the tenant permissions do not allow
+   (:mod:`app.security.tenants`);
 2. checks the arguments are a JSON object that matches the tool's schema;
 3. asks the Guardian to check the arguments (credentials, blocked patterns),
    so an agent cannot send a secret it saw to an external system;
@@ -37,6 +39,7 @@ from pydantic import BaseModel, Field
 from app.core.llm import ToolCall, ToolDefinition
 from app.observability.tracing import span
 from app.security.audit import AuditLog, AuditOutcome
+from app.security.tenants import TenantPermissions
 
 from .approvals import Approval, ApprovalService
 from .base import (
@@ -123,6 +126,7 @@ class ToolExecutor:
         approvals: ApprovalService | None = None,
         audit: AuditLog | None = None,
         metrics: ToolCallObserver | None = None,
+        tenant_permissions: TenantPermissions | None = None,
     ):
         permissions.validate(registry)
         policy = policy or ApprovalPolicy()
@@ -135,6 +139,7 @@ class ToolExecutor:
         self.approvals = approvals
         self.audit = audit
         self.metrics = metrics
+        self.tenant_permissions = tenant_permissions
         if approvals is not None:
             approvals.bind(self.run_approved)
 
@@ -152,6 +157,13 @@ class ToolExecutor:
                     f"(agents with tools: {', '.join(sorted(agents))})"
                 )
 
+    def serves(self, tool: Tool, tenant_id: str | None) -> bool:
+        """Whether runs of ``tenant_id`` may use ``tool`` (grants aside)."""
+        if tool.tenant_id is not None and tool.tenant_id != tenant_id:
+            return False
+        permissions = self.tenant_permissions
+        return permissions is None or permissions.allows_tool(tenant_id, tool.name)
+
     async def call(self, call: ToolCall, context: ToolContext) -> ToolCallRecord:
         """Run (or hold for approval) one tool call made by ``context.agent``."""
         started = time.perf_counter()
@@ -161,7 +173,7 @@ class ToolExecutor:
         with span("tool.call", tool=tool.name if tool else call.name) as call_span:
             if tool is None or not self.permissions.allowed(context.agent, tool.name):
                 record = _denied(call.name, f"tool {call.name!r} is not available to this agent")
-            elif not _serves_tenant(tool, context.tenant_id):
+            elif not self.serves(tool, context.tenant_id):
                 record = _denied(tool.name, f"tool {tool.name!r} is not available for this tenant")
             elif call.invalid_arguments is not None:
                 record = _denied(tool.name, "arguments are not a JSON object")
@@ -193,7 +205,7 @@ class ToolExecutor:
             tool = self.registry.get(approval.tool)
             if not self.permissions.allowed(approval.agent, tool.name):
                 record = _denied(tool.name, f"agent {approval.agent!r} may no longer use the tool")
-            elif not _serves_tenant(tool, approval.tenant_id):
+            elif not self.serves(tool, approval.tenant_id):
                 record = _denied(tool.name, f"tool {tool.name!r} is not available for this tenant")
             else:
                 record = self._precheck(tool, approval.arguments, context) or await self._invoke(
@@ -318,10 +330,6 @@ class ToolExecutor:
             )
 
 
-def _serves_tenant(tool: Tool, tenant_id: str | None) -> bool:
-    return tool.tenant_id is None or tool.tenant_id == tenant_id
-
-
 def _denied(tool: str, error: str, arguments: dict[str, Any] | None = None) -> ToolCallRecord:
     return ToolCallRecord(
         tool=tool,
@@ -344,15 +352,17 @@ class AgentToolbox:
     def max_calls(self) -> int:
         return self.executor.limits.max_calls_per_task
 
+    def tools_for(self, tenant_id: str | None) -> list[Tool]:
+        """The agent's tools that runs of ``tenant_id`` may use."""
+        return [tool for tool in self.tools if self.executor.serves(tool, tenant_id)]
+
     def definitions(self, tenant_id: str | None = None) -> list[ToolDefinition]:
         """Tool definitions for the model, with whether a call needs approval.
 
-        Tools that belong to another tenant than ``tenant_id`` are left out.
+        Only the tools runs of ``tenant_id`` may use (see :meth:`tools_for`).
         """
         definitions = []
-        for tool in self.tools:
-            if not _serves_tenant(tool, tenant_id):
-                continue
+        for tool in self.tools_for(tenant_id):
             description = tool.description.strip()
             if self.executor.policy.requires_approval(tool):
                 description += " (Needs human approval: the call is held, not run.)"
@@ -365,10 +375,16 @@ class AgentToolbox:
             )
         return definitions
 
-    def summary(self) -> str:
-        """One line for the planner: which tools this agent can use."""
+    def summary(self, tools: list[Tool] | None = None) -> str:
+        """One line for the planner: which tools this agent can use.
+
+        ``tools`` narrows the list (e.g. to :meth:`tools_for` a tenant).
+        """
+        tools = self.tools if tools is None else tools
+        if not tools:
+            return "No tools."
         parts = []
-        for tool in self.tools:
+        for tool in tools:
             description = " ".join(tool.description.split())
             if len(description) > _DESCRIPTION_FOR_PLANNER:
                 description = description[: _DESCRIPTION_FOR_PLANNER - 3] + "..."

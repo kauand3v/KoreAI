@@ -12,9 +12,16 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 
-from app.api.deps import CurrentPrincipal, TenantId, authenticate, get_audit, get_conversations
+from app.api.deps import (
+    CurrentPrincipal,
+    TenantId,
+    authenticate,
+    get_audit,
+    get_conversations,
+    require,
+)
 from app.memory import Conversation, ConversationMessage, ConversationStore
-from app.security import AuditLog
+from app.security import AuditLog, Permission
 
 router = APIRouter(
     prefix="/api/v1/conversations",
@@ -27,7 +34,12 @@ class ConversationDetail(Conversation):
     messages: list[ConversationMessage]
 
 
-@router.post("", status_code=status.HTTP_201_CREATED, response_model=Conversation)
+@router.post(
+    "",
+    status_code=status.HTTP_201_CREATED,
+    response_model=Conversation,
+    dependencies=[Depends(require(Permission.CONVERSATIONS_WRITE))],
+)
 async def create_conversation(
     principal: CurrentPrincipal,
     tenant_id: TenantId,
@@ -45,7 +57,11 @@ async def create_conversation(
     return conversation
 
 
-@router.get("", response_model=list[Conversation])
+@router.get(
+    "",
+    response_model=list[Conversation],
+    dependencies=[Depends(require(Permission.CONVERSATIONS_READ))],
+)
 async def list_conversations(
     tenant_id: TenantId,
     limit: int = Query(default=50, ge=1, le=200),
@@ -54,7 +70,11 @@ async def list_conversations(
     return store.list(tenant_id, limit=limit)
 
 
-@router.get("/{conversation_id}", response_model=ConversationDetail)
+@router.get(
+    "/{conversation_id}",
+    response_model=ConversationDetail,
+    dependencies=[Depends(require(Permission.CONVERSATIONS_READ))],
+)
 async def get_conversation(
     conversation_id: str,
     tenant_id: TenantId,
@@ -68,7 +88,11 @@ async def get_conversation(
     return ConversationDetail(**conversation.model_dump(), messages=messages)
 
 
-@router.delete("/{conversation_id}", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete(
+    "/{conversation_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(require(Permission.CONVERSATIONS_WRITE))],
+)
 async def delete_conversation(
     conversation_id: str,
     principal: CurrentPrincipal,

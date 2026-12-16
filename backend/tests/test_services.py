@@ -51,6 +51,9 @@ def clean_env(monkeypatch):
         "RUN_TIMEOUT_SECONDS",
         "RUN_MAX_TOKENS",
         "TRACE_MAX_SPANS",
+        "TENANT_PERMISSIONS_PATH",
+        "LLM_PRICES",
+        "LLM_PRICE_CURRENCY",
     ):
         monkeypatch.delenv(key, raising=False)
 
@@ -193,4 +196,54 @@ def test_the_sandbox_tool_can_be_turned_off(tmp_path, monkeypatch):
     services = default_services(settings(tmp_path, tools_enabled=True))
 
     assert "sandbox.run_python" not in services.tooling.registry.names()
+    asyncio.run(services.close())
+
+
+def test_tenant_permissions_are_wired_and_checked(tmp_path, monkeypatch):
+    monkeypatch.setenv("TOOLS_CONFIG_PATH", str(EXAMPLE_TOOLS))
+    monkeypatch.setenv("CRM_API_TOKEN", "crm-token")
+    monkeypatch.setenv("SANDBOX_ENABLED", "false")
+    path = tmp_path / "tenants.json"
+    path.write_text(json.dumps({"tenants": {"acme": {"agents": ["analyst"], "tools": ["crm.*"]}}}))
+    monkeypatch.setenv("TENANT_PERMISSIONS_PATH", str(path))
+
+    services = default_services(settings(tmp_path, tools_enabled=True))
+    assert services.orchestrator.agents_for("acme") == ["analyst"]
+    assert services.tooling.executor.tenant_permissions is services.orchestrator.tenant_permissions
+    asyncio.run(services.close())
+
+    path.write_text(json.dumps({"tenants": {"acme": {"agents": ["accountant"]}}}))
+    with pytest.raises(ValueError, match="unknown agent 'accountant'"):
+        default_services(settings(tmp_path, tools_enabled=True))
+
+
+def test_usage_is_metered_with_the_configured_prices(tmp_path, monkeypatch):
+    from app.observability.usage import SQLiteUsageStore
+
+    monkeypatch.setenv("LLM_PRICES", '{"ollama/*": {"input": 0}}')
+    services = default_services(settings(tmp_path))
+    assert isinstance(services.usage.store, SQLiteUsageStore)
+    assert services.orchestrator.usage_meter is services.usage
+    assert services.usage.prices.price_for("ollama", "llama3.1") is not None
+    asyncio.run(services.close())
+
+    monkeypatch.setenv("LLM_PRICES", "not json")
+    with pytest.raises(ValueError, match="LLM_PRICES"):
+        default_services(settings(tmp_path))
+
+
+def test_the_example_tenants_file_fits_the_example_tools_file(tmp_path, monkeypatch):
+    example = Path(__file__).resolve().parents[1] / "tenants.example.json"
+    monkeypatch.setenv("TOOLS_CONFIG_PATH", str(EXAMPLE_TOOLS))
+    monkeypatch.setenv("CRM_API_TOKEN", "crm-token")
+    monkeypatch.setenv("SANDBOX_ENABLED", "false")
+    monkeypatch.setenv("TENANT_PERMISSIONS_PATH", str(example))
+
+    services = default_services(settings(tmp_path, tools_enabled=True))
+
+    assert services.orchestrator.agents_for("globex") == ["researcher"]
+    executor = services.tooling.executor
+    add_note = services.tooling.registry.get("crm.add_note")
+    assert executor.serves(add_note, "acme") and not executor.serves(add_note, "globex")
+    assert not executor.serves(add_note, "initech")  # default: no tools
     asyncio.run(services.close())

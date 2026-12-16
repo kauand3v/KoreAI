@@ -115,3 +115,85 @@ def test_abort_finishes_unfinished_work_and_ignores_finished_runs():
     assert run.task("b").status is TaskStatus.SKIPPED
     run.abort("again")  # already finished: no change
     assert run.error == "cancelled"
+
+
+def two_tasks() -> Plan:
+    return Plan(
+        tasks=[
+            {"id": "a", "agent": "x", "instruction": "i"},
+            {"id": "b", "agent": "y", "instruction": "j", "depends_on": ["a"]},
+        ]
+    )
+
+
+def test_cancel_ends_the_run_and_its_unfinished_tasks():
+    run = Run(objective="o")
+    run.start(two_tasks())
+    run.task("a").start()
+
+    run.cancel("cancelled by key:k")
+
+    assert run.status is RunStatus.CANCELLED and run.finished and run.finished_at
+    assert run.error == "cancelled by key:k"
+    assert run.task("a").status is TaskStatus.FAILED
+    assert run.task("b").status is TaskStatus.SKIPPED
+    with pytest.raises(InvalidTransitionError):
+        run.cancel("twice")
+    run.abort("ignored")  # finished: no change
+    assert run.status is RunStatus.CANCELLED
+
+
+def test_a_planning_run_can_be_cancelled_but_not_a_finished_one():
+    planning = Run(objective="o")
+    planning.cancel("stop")
+    assert planning.status is RunStatus.CANCELLED
+
+    done = Run(objective="o")
+    done.start(Plan.single("x", "o"))
+    done.complete("out")
+    with pytest.raises(InvalidTransitionError):
+        done.cancel("too late")
+
+
+def test_resume_from_reuses_succeeded_tasks_and_resets_the_others():
+    source = Run(objective="o")
+    source.start(two_tasks())
+    source.task("a").start()
+    source.task("a").succeed("out-a", model="m", usage=Usage(prompt_tokens=7))
+    source.task("b").start()
+    source.cancel("stop")
+    assert source.resumable
+
+    run = Run(objective="o")
+    run.resume_from(source)
+
+    assert run.status is RunStatus.PLANNING and run.resumed_from == source.id
+    a, b = run.tasks
+    assert (a.status, a.output, a.model, a.reused) == (TaskStatus.SUCCEEDED, "out-a", "m", True)
+    assert a.usage == Usage() and run.usage == Usage()
+    assert (b.status, b.error, b.reused, b.depends_on) == (TaskStatus.PENDING, None, False, ["a"])
+    assert source.task("a").usage == Usage(prompt_tokens=7)  # the source is untouched
+    run.start_resumed()
+    assert run.status is RunStatus.RUNNING and run.tasks == [a, b]
+
+
+def test_resume_from_rejects_runs_that_cannot_be_resumed():
+    completed = Run(objective="o")
+    completed.start(Plan.single("x", "o"))
+    completed.complete("out")
+    unplanned = Run(objective="o")
+    unplanned.fail("planning failed")
+    for source in (completed, unplanned):
+        assert not source.resumable
+        with pytest.raises(ValueError):
+            Run(objective="o").resume_from(source)
+
+    started = Run(objective="o")
+    started.start(Plan.single("x", "o"))
+    failed = Run(objective="o")
+    failed.start(Plan.single("x", "o"))
+    failed.fail("x")
+    with pytest.raises(InvalidTransitionError):
+        started.resume_from(failed)
+    with pytest.raises(InvalidTransitionError):
+        Run(objective="o").start_resumed()

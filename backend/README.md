@@ -27,17 +27,17 @@ ruff format --check .
 | Path | Status |
 | --- | --- |
 | `app/main.py` | FastAPI app factory (`create_app`) and `app` instance. |
-| `app/api/` | Routers: `GET /health`; `/api/v1/runs`, `/api/v1/audit`, `/api/v1/conversations`, `/api/v1/knowledge`, `/api/v1/tools`, `/api/v1/approvals`, `/api/v1/integrations/slack` and `GET /metrics` when enabled. Authentication and tenant dependencies in `deps.py`. |
+| `app/api/` | Routers: `GET /health`; `/api/v1/runs`, `/api/v1/audit`, `/api/v1/usage`, `/api/v1/conversations`, `/api/v1/knowledge`, `/api/v1/tools`, `/api/v1/approvals`, `/api/v1/integrations/slack` and `GET /metrics` when enabled. Authentication, tenant and permission dependencies in `deps.py`. |
 | `app/core/` | Settings (env vars, `.env`), logging, SQLite helper (`db.py`), tenant ids (`tenancy.py`), outbound address checks (`net.py`). |
-| `app/core/llm/` | Model provider abstraction: base interface, Ollama and OpenAI adapters (with tool calling), model selection and fallback, embeddings. |
-| `app/observability/` | Request middleware (request id, timing, log line), run traces, Prometheus metrics. |
+| `app/core/llm/` | Model provider abstraction: base interface, Ollama and OpenAI adapters (with tool calling), model selection and fallback, embeddings, model prices (`pricing.py`). |
+| `app/observability/` | Request middleware (request id, timing, log line), run traces, Prometheus metrics, token and cost ledger (`usage.py`). |
 | `app/agents/` | Agent execution interface, specialists, Reviewer, Guardian, Browser, registry. |
 | `app/orchestration/` | Planner, plans, orchestration engine, execution state. |
 | `app/knowledge/` | PDF extraction, chunking, Qdrant vector store, ingestion service, retrieval, citations. |
 | `app/memory/` | Conversation memory and task memory (runs) in SQLite. |
 | `app/tools/` | Tool registry, permissions, approval policy, executor, approvals, REST connectors, tools file. |
 | `app/integrations/slack/` | Slack client, Slack tools, mentions as an entry point, approval buttons, request signatures. |
-| `app/security/` | API keys and authentication, audit log, secret handling, code sandbox, operator CLI (`python -m app.security`). |
+| `app/security/` | API keys and authentication, roles (`rbac.py`), tenant permissions (`tenants.py`), audit log, secret handling, code sandbox, operator CLI (`python -m app.security`). |
 
 `tests/test_package_layout.py` keeps that layout in place.
 
@@ -58,6 +58,8 @@ ruff format --check .
 | `MAX_PARALLEL_AGENTS` | Agent runtime: tasks that may run at the same time | `5` |
 | `MAX_PLAN_TASKS` | Agent runtime: most tasks a plan may contain | `8` |
 | `AGENT_TASK_TIMEOUT_SECONDS` | Agent runtime: time limit for one task | `120` |
+| `AGENT_TASK_RETRIES` | Agent runtime: extra attempts for a task after a provider outage or rate limit (`0` = off) | `1` |
+| `AGENT_TASK_RETRY_BACKOFF_SECONDS` | Agent runtime: wait before the first retry, doubled for each further one | `2` |
 | `REVIEW_RESULTS` | Agent runtime: run the Reviewer on each result | `true` |
 | `GUARDIAN_MAX_OBJECTIVE_CHARS` | Guardian: longest objective accepted | `20000` |
 | `GUARDIAN_BLOCKED_PATTERNS` | Guardian: JSON list of regexes blocked in objectives and outputs | none |
@@ -68,7 +70,10 @@ ruff format --check .
 | `BROWSER_MAX_CHARS_PER_PAGE` | Browser: page text passed to the LLM | `20000` |
 | `BROWSER_TIMEOUT_SECONDS` | Browser: per-request timeout | `15` |
 | `RUNS_API_ENABLED` | Mount `/api/v1/runs` (and `/api/v1/audit`) | `false` |
-| `AUTH_MODE` | `shared_key` (one key, any tenant; refused in production) or `api_keys` (per-tenant keys) | `shared_key` |
+| `AUTH_MODE` | `shared_key` (one key, any tenant; refused in production) or `api_keys` (per-tenant keys with roles) | `shared_key` |
+| `TENANT_PERMISSIONS_PATH` | JSON file: agents and tools each tenant may use (see [Tenant permissions](#tenant-permissions)) | none (all allowed) |
+| `LLM_PRICES` | JSON prices per million tokens by `<provider>/<model>` or `<provider>/*` (see [Token consumption and cost](#token-consumption-and-cost)) | none |
+| `LLM_PRICE_CURRENCY` | Currency of `LLM_PRICES` (three letters) | `USD` |
 | `RUNS_API_KEY` | Shared `X-API-Key` with `AUTH_MODE=shared_key`, at least 32 characters | none |
 | `RUNS_API_MAX_ACTIVE` | Most runs in flight through the API (`429` beyond) | `10` |
 | `RUNS_MAX_ACTIVE_PER_TENANT` | Most runs in flight for one tenant (API and Slack; `429` beyond) | none |
@@ -250,15 +255,19 @@ curl -X POST localhost:8000/api/v1/runs -H "X-API-Key: $RUNS_API_KEY" \
   -H 'content-type: application/json' \
   -d '{"objective": "Summarise the risks in this notice: ...", "agent": null}'
 # 202 {"id": "...", "status": "planning", ...}
-curl localhost:8000/api/v1/runs/<id> -H "X-API-Key: $RUNS_API_KEY"   # poll until completed/failed
+curl localhost:8000/api/v1/runs/<id> -H "X-API-Key: $RUNS_API_KEY"   # poll until completed/failed/cancelled
 curl localhost:8000/api/v1/runs -H "X-API-Key: $RUNS_API_KEY"        # recent runs
+curl -X POST localhost:8000/api/v1/runs/<id>/cancel -H "X-API-Key: $RUNS_API_KEY"   # stop it
+curl -X POST localhost:8000/api/v1/runs/<id>/resume -H "X-API-Key: $RUNS_API_KEY"   # 202, a new run
 ```
 
 Runs execute in the background; at most `RUNS_API_MAX_ACTIVE` at once,
 and at most `RUNS_MAX_ACTIVE_PER_TENANT` for one tenant (`429` beyond). A
 run that goes over `RUN_TIMEOUT_SECONDS` or `RUN_MAX_TOKENS` is stopped and
 failed with the reason. `GET /api/v1/runs/<id>/trace` returns its trace. An unknown `agent` or a blank objective is `422`. Runs still
-in flight are cancelled (marked failed) when the server stops. With an
+in flight are stopped (marked failed) when the server stops. `cancel` and
+`resume` are described under [Failure recovery and execution
+controls](#failure-recovery-and-execution-controls). With an
 `X-Tenant-ID` header the run works for that tenant (its documents and
 conversations) and is listed and readable only with the same header; see
 [Knowledge and memory](#knowledge-and-memory-appknowledge-appmemory).
@@ -273,9 +282,9 @@ Limits, on purpose:
   and forbid invented sources.
 - With `AUTH_MODE=shared_key` the key is shared: any holder can name any
   tenant in `X-Tenant-ID`. Use `AUTH_MODE=api_keys` to bind keys to
-  tenants. There are no roles (RBAC is not implemented).
-- Runs persist only with `MEMORY_ENABLED`. No streaming or retries beyond
-  the model router's fallback.
+  tenants and give them roles.
+- Runs persist only with `MEMORY_ENABLED`. No streaming. Tasks are retried
+  only after provider outages and rate limits (see below).
 
 Tests in `tests/runtime/` and `tests/test_runs_api.py` cover each piece with
 a scripted LLM client, fake agents, mocked HTTP and a fake DNS resolver,
@@ -583,9 +592,9 @@ Two modes, chosen with `AUTH_MODE`:
 Keys are managed by operators on the command line (no HTTP endpoint):
 
 ```bash
-python -m app.security keys create --tenant acme --name "crm sync" --expires-in-days 90
+python -m app.security keys create --tenant acme --name "crm sync" --role member --expires-in-days 90
 # prints the key once: kai_3f2a..._...
-python -m app.security keys list --tenant acme
+python -m app.security keys list --tenant acme       # with each key's role
 python -m app.security keys revoke <key id>
 ```
 
@@ -594,6 +603,57 @@ missing, unknown, revoked or expired key is `401`; the refusal is audited
 (`auth.failed`, with the key id but never the key) and counted. Requests
 from Slack keep using Slack's signature, and runs they start work for
 `SLACK_TENANT_ID`.
+
+### Roles (`app/security/rbac.py`)
+
+Every API key has one of four roles; each includes the one before it:
+
+| Role | May |
+| --- | --- |
+| `viewer` | read runs and traces, conversations, documents and search, tools and approvals |
+| `member` (default) | also start, cancel and resume runs, create and delete conversations, upload and delete documents |
+| `approver` | also approve and reject tool calls |
+| `admin` | also read the audit log and usage and cost |
+
+Every route declares the permission it needs (`runs:read`, `runs:write`,
+`conversations:read`, `conversations:write`, `documents:read`,
+`documents:write`, `tools:read`, `approvals:decide`, `audit:read`,
+`usage:read`); `tests/test_rbac_api.py` checks that no route lacks one. A
+key without the permission gets `403` ("the viewer role does not allow
+runs:write"), and the refusal is audited (`access.denied`) and counted
+(`koreai_auth_failures_total{reason="forbidden"}`). Keys created before
+roles existed are `admin`, so upgrading changes nothing for them, and so is
+the shared key of `AUTH_MODE=shared_key`. To change a key's role, create a
+new key and revoke the old one. Slack approvers are set apart, by
+`SLACK_APPROVER_IDS`.
+
+### Tenant permissions
+
+Optional: `TENANT_PERMISSIONS_PATH` names a JSON file with the agents and
+tools each tenant's runs may use (start from `tenants.example.json`):
+
+```json
+{
+  "default": {"agents": "*", "tools": []},
+  "tenants": {
+    "acme": {"agents": ["researcher", "analyst", "creative"], "tools": ["crm.*"]},
+    "globex": {"agents": ["researcher"], "tools": ["crm.find_contacts"]}
+  }
+}
+```
+
+- The planner sees only the tenant's agents (with only the tools the tenant
+  may use), a run naming another agent is refused (`403` over HTTP), and
+  `GET /api/v1/tools` lists only what the tenant may use.
+- Tools are narrowed, never widened: an agent calls a tool only if its grant
+  in the tools file and its run's tenant both allow it. Other calls are
+  refused by the executor and the tools are not shown to the model.
+- `default` covers tenants not listed and runs without a tenant; when
+  omitted it allows everything. Without the file every tenant may use
+  everything, as before.
+- The file is checked at startup against the agents and tools that exist:
+  an unknown agent, a tool pattern that matches nothing or an unknown key
+  stops the backend.
 
 ### Tenant isolation
 
@@ -615,11 +675,62 @@ On top of the per-task and per-tool limits of Phases 2 and 4:
 - Each limit hit is logged, counted (`koreai_execution_limits_hit_total`)
   and audited (`run.limit_exceeded`).
 
+### Failure recovery and execution controls
+
+- **Task retries.** A task that failed because every model in the fallback
+  chain was unavailable or rate limited is run again, up to
+  `AGENT_TASK_RETRIES` times (default 1), after
+  `AGENT_TASK_RETRY_BACKOFF_SECONDS` (default 2, doubled for each further
+  retry). Other failures (invalid request, rejected credentials, unusable
+  answer, timeout, blocked output) are not retried, nor is a task that
+  already ran a tool or asked for an approval, so an action is never done
+  twice; nor when the run's token budget is used up. The task records
+  `attempts` and `retry_errors`, its usage includes the failed attempts, and
+  retries are counted (`koreai_task_retries_total`).
+- **Cancel.** `POST /api/v1/runs/{id}/cancel` (`runs:write`) stops a run in
+  progress: running tasks are stopped (a tool call already sent may still
+  take effect), the run ends `cancelled` with `cancelled by <actor>` as its
+  error, and `run.cancelled` is audited. `409` once the run has finished.
+- **Resume.** `POST /api/v1/runs/{id}/resume` (`runs:write`) starts a new run
+  from a `failed` or `cancelled` one, with the same objective, conversation
+  and plan: the tasks that succeeded are reused as they are (`reused`, their
+  tokens stay counted in the original run) and the others run again; a run
+  that failed only at the review is reviewed again. The Guardian checks the
+  objective again and the plan's agents are checked against the tenant's
+  permissions again. It answers `202` with the new run (`resumed_from`
+  names the original, which does not change), counts against the run
+  limits, and `run.resumed` is audited. `409` for a completed run, a run in
+  progress, or one that stopped before it had a plan (start a new run).
+
+### Token consumption and cost
+
+Every model call is recorded: planning, each task attempt, the review and
+document embeddings (ingestion and search), with the tenant, run, task,
+provider, model, prompt and completion tokens and cost (table `llm_usage`).
+Prices come from `LLM_PRICES`, per million tokens, by model or by provider:
+
+```bash
+LLM_PRICES='{"openai/gpt-4o-mini": {"input": 0.15, "output": 0.6}, "ollama/*": {"input": 0}}'
+```
+
+There are no built-in prices: a call of a model without a price is counted
+as unpriced, not as free. Each run shows its cost (`run.cost`: amount,
+currency, priced and unpriced calls) and each LLM span its cost; `GET
+/metrics` counts cost per model (`koreai_llm_cost_total`).
+`GET /api/v1/usage` (`usage:read`, admins) sums the tenant's calls, tokens
+and cost, optionally between `since` and `until`, grouped by `model`
+(default), `day` or `run`:
+
+```bash
+curl "localhost:8000/api/v1/usage?group_by=day&since=2026-12-01T00:00:00Z" -H "X-API-Key: $KEY"
+```
+
 ### Audit log
 
 An append-only record of security-relevant actions, in SQLite (table
 `audit_events`, no update or delete in the code) and as JSON lines on the
-`koreai.audit` logger: `auth.failed`, `run.created`, `run.limit_exceeded`,
+`koreai.audit` logger: `auth.failed`, `access.denied`, `run.created`,
+`run.cancelled`, `run.resumed`, `run.limit_exceeded`,
 `tool.called`, `approval.approved`, `approval.rejected`,
 `document.uploaded`, `document.deleted`, `conversation.created`,
 `conversation.deleted`, `api_key.created`, `api_key.revoked`. Each event has
@@ -646,8 +757,9 @@ curl "localhost:8000/api/v1/audit?action=approval.&limit=50" -H "X-API-Key: $KEY
   protected by `Authorization: Bearer <METRICS_TOKEN>`: HTTP requests and
   latency by route template, runs by status, active runs and run duration,
   tasks by agent, LLM calls, latency and tokens by provider and model, tool
-  calls by tool and status, authentication failures, Guardian blocks and
-  limits hit. Labels never hold tenant ids, run ids or user input.
+  calls by tool and status, authentication failures and refusals, Guardian
+  blocks, limits hit, task retries and LLM cost by provider and model.
+  Labels never hold tenant ids, run ids or user input.
 
 ### Secrets (`app/security/secrets.py`)
 
@@ -680,16 +792,25 @@ needs a backend run on a host prepared for it. Validate the host's Docker
 and gVisor installation independently: time limits alone are not a security
 boundary.
 
-Known limits: no roles (RBAC), no tenant-level tool or agent permissions, no
-cost tracking in money, no key management over HTTP, no user accounts or
-single sign-on, and no trace exporter (such as OpenTelemetry); traces are
-kept with the run.
+Known limits: the four roles are fixed (no custom roles), cost is tracked
+but not limited (no cost budgets), no key management over HTTP, no user
+accounts or single sign-on, and no trace exporter (such as OpenTelemetry);
+traces are kept with the run.
 
 Tests: `tests/security/`, `tests/observability/`,
-`tests/runtime/test_engine_phase5.py`, `tests/tools/test_executor_tenancy.py`,
-`tests/integrations/test_slack_tenant.py` and `tests/test_auth_api.py` use
-fake clocks, SQLite in memory, a fake Docker process and scripted LLMs. No
-test needs Docker or calls a model.
+`tests/runtime/test_engine_phase5.py`, `tests/runtime/test_engine_recovery.py`,
+`tests/tools/test_executor_tenancy.py`, `tests/integrations/test_slack_tenant.py`,
+`tests/test_auth_api.py` and `tests/test_rbac_api.py` use fake clocks,
+SQLite in memory, a fake Docker process and scripted LLMs. No test needs
+Docker or calls a model.
+
+End to end, `tests/e2e/test_server.py` runs the real server under uvicorn
+with the production wiring (`default_services`), keys created with the CLI,
+a fake Ollama server and a fake CRM over HTTP: a planned run with a tool call
+held for approval, approval by an approver, the CRM call, cost, trace,
+audit and metrics; a retried provider outage; cancel and resume. In CI,
+`infrastructure/compose/smoke-test.sh` starts the compose stack and checks
+health, authentication and roles against the backend container.
 
 ## `GET /health`
 

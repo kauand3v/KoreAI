@@ -56,6 +56,26 @@ class AllModelsFailedError(LLMError):
         super().__init__(f"all models failed: {detail}")
 
 
+_TRANSIENT = (ProviderUnavailableError, RateLimitError)
+
+
+def is_transient(exc: BaseException) -> bool:
+    """True when ``exc``, or an error it was raised from, means the model
+    providers were only temporarily unable to answer: every model tried was
+    unavailable or rate limited. Trying again later can then succeed, unlike
+    for an invalid request, rejected credentials or an unusable answer."""
+    seen: set[int] = set()
+    error: BaseException | None = exc
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        if isinstance(error, AllModelsFailedError):
+            return bool(error.errors) and all(isinstance(e, _TRANSIENT) for _, e in error.errors)
+        if isinstance(error, ProviderError):
+            return isinstance(error, _TRANSIENT)
+        error = error.__cause__
+    return False
+
+
 def error_for_status(provider: str, status_code: int, body: str) -> ProviderError:
     """Map an HTTP error status to the matching ``ProviderError`` subclass."""
     message = f"HTTP {status_code}: {body[:500]}"

@@ -12,4 +12,12 @@ Mounted read-only at `/config` in the backend container.
   It is not committed (`.gitignore`). It holds no secrets: connectors name the
   environment variable of their credentials, set in `../connectors.env`.
 
-See "Tools and integrations" in `backend/README.md` for the file format.
+- `tenants.json` (optional): the agents and tools each tenant may use, read
+  when `TENANT_PERMISSIONS_PATH=/config/tenants.json`. Start from the example:
+
+  ```bash
+  cp backend/tenants.example.json infrastructure/compose/config/tenants.json
+  ```
+
+See "Tools and integrations" and "Tenant permissions" in `backend/README.md`
+for the file formats.

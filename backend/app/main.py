@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from fastapi import FastAPI
 
 from app.api.router import api_router
-from app.api.routes import audit, conversations, knowledge, runs, slack, tools
+from app.api.routes import audit, conversations, knowledge, runs, slack, tools, usage
 from app.api.routes import metrics as metrics_routes
 from app.core.config import Settings, get_settings
 from app.core.logging import configure_logging
@@ -19,6 +19,7 @@ from app.knowledge import KnowledgeService
 from app.memory import ConversationStore
 from app.observability.metrics import Metrics
 from app.observability.middleware import RequestContextMiddleware
+from app.observability.usage import UsageMeter
 from app.orchestration import Orchestrator
 from app.security import APIKeyStore, AuditLog, Authenticator
 from app.tools import Tooling
@@ -42,6 +43,8 @@ class Services:
     api_keys: APIKeyStore | None = None
     #: The audit log (log stream only when there is no database).
     audit: AuditLog | None = None
+    #: Token consumption and cost of every model call (GET /api/v1/usage).
+    usage: UsageMeter | None = None
 
 
 ServicesFactory = Callable[[Settings], Services]
@@ -52,6 +55,7 @@ def default_services(settings: Settings, metrics: Metrics | None = None) -> Serv
     from app.agents import BrowserSettings, GuardianAgent, GuardianPolicy
     from app.core.db import SQLiteDatabase
     from app.core.llm import LLMSettings, build_embedder, build_router
+    from app.core.llm.pricing import PriceTable
     from app.integrations.slack import (
         SlackApprovalNotifier,
         SlackClient,
@@ -62,8 +66,10 @@ def default_services(settings: Settings, metrics: Metrics | None = None) -> Serv
     )
     from app.knowledge import DocumentStore, KnowledgeSettings, QdrantVectorStore
     from app.memory import MemorySettings, SQLiteRunStore
+    from app.observability.usage import SQLiteUsageStore
     from app.orchestration import OrchestrationSettings, build_orchestrator
     from app.security import SandboxSettings, SQLiteAuditStore
+    from app.security.tenants import TenantPermissions
     from app.tools import SQLiteApprovalStore, ToolsConfig, ToolsSettings, build_tooling
     from app.tools.sandbox import sandbox_tools
 
@@ -79,6 +85,8 @@ def default_services(settings: Settings, metrics: Metrics | None = None) -> Serv
             "with AUTH_MODE=api_keys, Slack events and approvals need SLACK_TENANT_ID "
             "(the tenant the Slack workspace belongs to)"
         )
+    tenant_permissions = TenantPermissions.from_env()
+    prices = PriceTable.from_env()
     tools_config = tools_settings = None
     if settings.tools_enabled:
         tools_settings = ToolsSettings.from_env()
@@ -90,6 +98,8 @@ def default_services(settings: Settings, metrics: Metrics | None = None) -> Serv
     db = SQLiteDatabase(settings.sqlite_path)
     audit_log = AuditLog(SQLiteAuditStore(db))
     api_keys = APIKeyStore(db)
+    usage_meter = UsageMeter(prices, SQLiteUsageStore(db), metrics=metrics)
+    router.usage = usage_meter
 
     conversation_store = run_store = None
     if settings.memory_enabled:
@@ -113,6 +123,7 @@ def default_services(settings: Settings, metrics: Metrics | None = None) -> Serv
                 router.registry,
                 knowledge_settings.embedding_model,
                 batch_size=knowledge_settings.embedding_batch_size,
+                usage=usage_meter,
             ),
             knowledge_settings,
         )
@@ -159,7 +170,15 @@ def default_services(settings: Settings, metrics: Metrics | None = None) -> Serv
         tools=tooling.executor if tooling else None,
         audit=audit_log,
         metrics=metrics,
+        tenant_permissions=tenant_permissions,
+        usage_meter=usage_meter,
     )
+    if tenant_permissions is not None:
+        tenant_permissions.validate_against(
+            orchestrator.agents.names(), tooling.registry.names() if tooling else None
+        )
+        if tooling is not None:
+            tooling.executor.tenant_permissions = tenant_permissions
 
     slack = None
     if slack_client is not None and (slack_settings.events_enabled or notifier is not None):
@@ -202,6 +221,7 @@ def default_services(settings: Settings, metrics: Metrics | None = None) -> Serv
         slack=slack,
         api_keys=api_keys,
         audit=audit_log,
+        usage=usage_meter,
     )
 
 
@@ -236,6 +256,7 @@ def create_app(
             await services.close()
             raise
         app.state.audit = services.audit or AuditLog()
+        app.state.usage = services.usage
         app.state.orchestrator = services.orchestrator
         app.state.conversations = services.conversations
         app.state.knowledge = services.knowledge
@@ -255,6 +276,7 @@ def create_app(
     if settings.runs_api_enabled:
         app.include_router(runs.router)
         app.include_router(audit.router)
+        app.include_router(usage.router)
         # Each Slack endpoint answers 404 unless its Slack feature is configured.
         app.include_router(slack.router)
     if settings.memory_enabled:

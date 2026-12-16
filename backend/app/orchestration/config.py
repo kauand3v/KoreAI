@@ -16,6 +16,17 @@ Execution boundaries per run (Phase 5):
   already running finish, so a run can end slightly over budget. Empty: no
   budget.
 - ``TRACE_MAX_SPANS``: most trace spans kept per run.
+
+Failure recovery (Phase 5):
+
+- ``AGENT_TASK_RETRIES``: extra attempts for a task that failed because the
+  model providers were unavailable or rate limited (every model in the
+  fallback chain). Other failures, such as a timeout, an unusable answer or
+  a blocked output, are not retried, and neither is a task that already ran
+  a tool or asked for an approval, so an action is never done twice.
+  Default 1; 0 turns retries off.
+- ``AGENT_TASK_RETRY_BACKOFF_SECONDS``: wait before the first retry, doubled
+  for each further retry. Default 2.
 """
 
 from __future__ import annotations
@@ -34,6 +45,8 @@ class OrchestrationSettings(BaseModel):
     run_timeout_seconds: float = Field(default=600.0, gt=0)
     run_max_tokens: int | None = Field(default=None, ge=1)
     trace_max_spans: int = Field(default=500, ge=10, le=10_000)
+    task_retries: int = Field(default=1, ge=0, le=5)
+    task_retry_backoff_seconds: float = Field(default=2.0, ge=0, le=60)
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> OrchestrationSettings:
@@ -46,6 +59,8 @@ class OrchestrationSettings(BaseModel):
             "run_timeout_seconds": "RUN_TIMEOUT_SECONDS",
             "run_max_tokens": "RUN_MAX_TOKENS",
             "trace_max_spans": "TRACE_MAX_SPANS",
+            "task_retries": "AGENT_TASK_RETRIES",
+            "task_retry_backoff_seconds": "AGENT_TASK_RETRY_BACKOFF_SECONDS",
         }
         values = {
             field: value for field, key in keys.items() if (value := env.get(key, "").strip())

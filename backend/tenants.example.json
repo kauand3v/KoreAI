@@ -1,0 +1,7 @@
+{
+  "default": {"agents": "*", "tools": []},
+  "tenants": {
+    "acme": {"agents": ["researcher", "analyst", "creative"], "tools": ["crm.*"]},
+    "globex": {"agents": ["researcher"], "tools": ["crm.find_contacts"]}
+  }
+}

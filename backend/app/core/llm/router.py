@@ -61,6 +61,20 @@ class LLMCallObserver(Protocol):
     ) -> None: ...
 
 
+class UsageRecorder(Protocol):
+    """Records successful calls for cost tracking (:class:`app.observability.usage.UsageMeter`)."""
+
+    def record(
+        self,
+        kind: str,
+        provider: str,
+        model: str,
+        *,
+        prompt_tokens: int = 0,
+        completion_tokens: int = 0,
+    ) -> float | None: ...
+
+
 class ModelRouter:
     """Selects the model for a request and falls back when a provider fails.
 
@@ -69,7 +83,9 @@ class ModelRouter:
     the next model; a non-retryable one (e.g. invalid request) is raised as is.
 
     Every attempt is an ``llm.chat`` span in the current run's trace (so
-    fallbacks show as several spans) and is reported to ``metrics``.
+    fallbacks show as several spans) and is reported to ``metrics``. Every
+    successful call is recorded by ``usage`` (tokens and cost, per tenant and
+    run).
     """
 
     def __init__(
@@ -79,9 +95,11 @@ class ModelRouter:
         fallback_models: Sequence[ModelRef | str] = (),
         *,
         metrics: LLMCallObserver | None = None,
+        usage: UsageRecorder | None = None,
     ):
         self.registry = registry
         self.metrics = metrics
+        self.usage = usage
         self.default_model = _as_ref(default_model)
         self.fallback_models = [_as_ref(m) for m in fallback_models]
         # Fail at startup, not on the first request, if the config names a
@@ -144,6 +162,9 @@ class ModelRouter:
                     prompt_tokens=usage.prompt_tokens,
                     completion_tokens=usage.completion_tokens,
                 )
+                cost = self._record_usage(ref, usage.prompt_tokens, usage.completion_tokens)
+                if cost is not None:
+                    attempt_span.set(cost=cost)
                 logger.info(
                     "llm call ok model=%s latency_ms=%.0f prompt_tokens=%d "
                     "completion_tokens=%d fallback=%s",
@@ -156,6 +177,23 @@ class ModelRouter:
                 return response
 
         raise AllModelsFailedError(errors)
+
+    def _record_usage(
+        self, ref: ModelRef, prompt_tokens: int, completion_tokens: int
+    ) -> float | None:
+        if self.usage is None:
+            return None
+        try:
+            return self.usage.record(
+                "chat",
+                ref.provider,
+                ref.model,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+            )
+        except Exception:
+            logger.exception("usage recording failed")
+            return None
 
     def _observe(
         self,

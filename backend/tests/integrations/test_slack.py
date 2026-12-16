@@ -16,6 +16,8 @@ from app.integrations.slack import (
     slack_tools,
     verify,
 )
+from app.integrations.slack.messages import run_reply
+from app.orchestration import Plan, Run
 from app.tools import ToolAccess, ToolError, ToolRegistry
 
 from .conftest import SECRET, TOKEN, FakeSlack, slack_settings
@@ -179,3 +181,11 @@ def test_read_messages_returns_only_the_useful_fields():
             {"user": "B1", "bot": True, "text": "beep", "ts": "1.0", "thread_ts": "0.5"},
         ],
     }
+
+
+def test_the_reply_to_a_cancelled_run_says_it_was_stopped_and_by_whom():
+    run = Run(objective="o")
+    run.start(Plan.single("analyst", "o"))
+    run.cancel("cancelled by key:abc")
+
+    assert run_reply(run).splitlines()[0] == "Run stopped: cancelled by key:abc"

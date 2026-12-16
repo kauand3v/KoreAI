@@ -119,10 +119,11 @@ def build_specialists(
         description = spec.description
         if toolbox is not None:
             description = f"{description} {toolbox.summary()}"
+        options = {"toolbox": toolbox, "planner_description": spec.description}
         if spec is RESEARCHER_WITH_DOCUMENTS:
             agents.append(
-                KnowledgeAgent(spec.name, description, prompt, client, retriever, toolbox=toolbox)
+                KnowledgeAgent(spec.name, description, prompt, client, retriever, **options)
             )
         else:
-            agents.append(LLMAgent(spec.name, description, prompt, client, toolbox=toolbox))
+            agents.append(LLMAgent(spec.name, description, prompt, client, **options))
     return agents

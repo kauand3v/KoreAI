@@ -2,6 +2,10 @@
 
 State changes go through methods that check the transition is allowed, so a
 run can never, for example, go from ``completed`` back to ``running``.
+A run ends ``completed``, ``failed`` or ``cancelled`` (stopped on request).
+A failed or cancelled run that had a plan can be resumed by a new run
+(:meth:`Run.resume_from`), which keeps the tasks that succeeded and runs
+the others again.
 Runs are kept by a :class:`RunStore`: :class:`InMemoryRunStore` here, or the
 SQLite-backed task memory (:class:`app.memory.SQLiteRunStore`), which keeps
 finished runs across restarts.
@@ -20,6 +24,7 @@ from app.agents import GuardianFinding, Review
 from app.core.llm import Usage
 from app.knowledge.citations import Citation, sort_citations
 from app.observability.tracing import Span, new_trace_id
+from app.observability.usage import RunCost
 from app.tools import ToolCallRecord, ToolCallStatus
 
 from .plan import Plan
@@ -43,7 +48,11 @@ class RunStatus(StrEnum):
     REVIEWING = "reviewing"
     COMPLETED = "completed"
     FAILED = "failed"
+    CANCELLED = "cancelled"  # stopped on request (see Orchestrator.cancel)
 
+
+#: Statuses a run ends in.
+FINISHED = frozenset({RunStatus.COMPLETED, RunStatus.FAILED, RunStatus.CANCELLED})
 
 _TASK_TRANSITIONS: dict[TaskStatus, set[TaskStatus]] = {
     TaskStatus.PENDING: {TaskStatus.RUNNING, TaskStatus.SKIPPED},
@@ -54,11 +63,17 @@ _TASK_TRANSITIONS: dict[TaskStatus, set[TaskStatus]] = {
 }
 
 _RUN_TRANSITIONS: dict[RunStatus, set[RunStatus]] = {
-    RunStatus.PLANNING: {RunStatus.RUNNING, RunStatus.FAILED},
-    RunStatus.RUNNING: {RunStatus.REVIEWING, RunStatus.COMPLETED, RunStatus.FAILED},
-    RunStatus.REVIEWING: {RunStatus.COMPLETED, RunStatus.FAILED},
+    RunStatus.PLANNING: {RunStatus.RUNNING, RunStatus.FAILED, RunStatus.CANCELLED},
+    RunStatus.RUNNING: {
+        RunStatus.REVIEWING,
+        RunStatus.COMPLETED,
+        RunStatus.FAILED,
+        RunStatus.CANCELLED,
+    },
+    RunStatus.REVIEWING: {RunStatus.COMPLETED, RunStatus.FAILED, RunStatus.CANCELLED},
     RunStatus.COMPLETED: set(),
     RunStatus.FAILED: set(),
+    RunStatus.CANCELLED: set(),
 }
 
 
@@ -80,6 +95,13 @@ class TaskState(BaseModel):
     citations: list[Citation] = Field(default_factory=list)
     #: Tool calls the agent made, in order, whatever their outcome.
     tool_calls: list[ToolCallRecord] = Field(default_factory=list)
+    #: Times the agent was run for this task (more than 1 after retries).
+    attempts: int = 0
+    #: Errors of the attempts that failed and were retried (AGENT_TASK_RETRIES).
+    retry_errors: list[str] = Field(default_factory=list)
+    #: Result taken over from the run this one resumes (see ``Run.resumed_from``):
+    #: not run again, and its tokens are counted in that run, not this one.
+    reused: bool = False
     started_at: datetime | None = None
     finished_at: datetime | None = None
 
@@ -136,6 +158,8 @@ class Run(BaseModel):
     conversation_id: str | None = None
     #: Who started the run: ``key:<id>``, ``shared-key``, ``slack:<user id>``...
     created_by: str | None = None
+    #: The failed or cancelled run this one resumes (see :meth:`resume_from`).
+    resumed_from: str | None = None
     status: RunStatus = RunStatus.PLANNING
     plan: Plan | None = None
     tasks: list[TaskState] = Field(default_factory=list)
@@ -146,6 +170,9 @@ class Run(BaseModel):
     #: Tokens spent on the review, also when it failed to produce a verdict.
     review_usage: Usage = Field(default_factory=Usage)
     planning_usage: Usage = Field(default_factory=Usage)
+    #: What the run's model calls cost, with LLM_PRICES (see app.observability.usage).
+    #: ``None`` when cost tracking is off.
+    cost: RunCost | None = None
     created_at: datetime = Field(default_factory=_now)
     finished_at: datetime | None = None
     #: Execution trace (see app.observability.tracing). Served by
@@ -170,7 +197,19 @@ class Run(BaseModel):
 
     @property
     def finished(self) -> bool:
-        return self.status in (RunStatus.COMPLETED, RunStatus.FAILED)
+        return self.status in FINISHED
+
+    @property
+    def resumable(self) -> bool:
+        """Failed or cancelled after planning: a new run can pick it up."""
+        return self.status in (RunStatus.FAILED, RunStatus.CANCELLED) and self.plan is not None
+
+    def check_resumable(self) -> None:
+        """Raise ``ValueError`` saying why this run cannot be resumed, if it cannot."""
+        if self.status not in (RunStatus.FAILED, RunStatus.CANCELLED):
+            raise ValueError(f"only failed or cancelled runs can be resumed (status {self.status})")
+        if self.plan is None:
+            raise ValueError("run stopped before it had a plan: start a new run instead")
 
     @computed_field
     @property
@@ -206,6 +245,41 @@ class Run(BaseModel):
             for t in plan.tasks
         ]
 
+    def resume_from(self, source: Run) -> None:
+        """Take over ``source``'s plan before this run starts.
+
+        Tasks that succeeded in ``source`` keep their result, citations and
+        model and are marked ``reused``: they are not run again and their
+        tokens stay counted in ``source`` (their tool calls stay there too).
+        Every other task starts over. Start the run with
+        :meth:`start_resumed`.
+        """
+        if self.status is not RunStatus.PLANNING or self.plan is not None:
+            raise InvalidTransitionError(f"run {self.id}: cannot resume once started")
+        source.check_resumable()
+        self.resumed_from = source.id
+        self.plan = source.plan
+        self.tasks = [
+            task.model_copy(
+                deep=True,
+                update={"reused": True, "usage": Usage(), "tool_calls": [], "retry_errors": []},
+            )
+            if task.status is TaskStatus.SUCCEEDED
+            else TaskState(
+                id=task.id,
+                agent=task.agent,
+                instruction=task.instruction,
+                depends_on=list(task.depends_on),
+            )
+            for task in source.tasks
+        ]
+
+    def start_resumed(self) -> None:
+        """Start running a run prepared by :meth:`resume_from`."""
+        if self.plan is None or self.resumed_from is None:
+            raise InvalidTransitionError(f"run {self.id}: not prepared by resume_from")
+        self._move(RunStatus.RUNNING)
+
     def start_review(self) -> None:
         self._move(RunStatus.REVIEWING)
 
@@ -222,19 +296,30 @@ class Run(BaseModel):
             self.output = output
         self.finished_at = _now()
 
+    def cancel(self, reason: str) -> None:
+        """End an unfinished run as ``cancelled``: its running tasks fail and
+        its pending ones are skipped, with ``reason``."""
+        self._move(RunStatus.CANCELLED)
+        self._stop_tasks(reason)
+        self.error = reason
+        self.finished_at = _now()
+
     def abort(self, reason: str) -> None:
         """Fail an unfinished run and its unfinished tasks with ``reason``.
 
         Does nothing on a run that already finished.
         """
-        if self.status in (RunStatus.COMPLETED, RunStatus.FAILED):
+        if self.finished:
             return
+        self._stop_tasks(reason)
+        self.fail(reason)
+
+    def _stop_tasks(self, reason: str) -> None:
         for task in self.tasks:
             if task.status is TaskStatus.RUNNING:
                 task.fail(reason)
             elif task.status is TaskStatus.PENDING:
                 task.skip(reason)
-        self.fail(reason)
 
 
 class RunStore(Protocol):

@@ -31,6 +31,7 @@ from .errors import (
     ProviderResponseError,
     ProviderUnavailableError,
     RateLimitError,
+    is_transient,
 )
 from .providers.ollama import OllamaProvider
 from .providers.openai import OpenAIProvider
@@ -99,4 +100,5 @@ __all__ = [
     "build_embedder",
     "build_registry",
     "build_router",
+    "is_transient",
 ]

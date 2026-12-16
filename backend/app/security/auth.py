@@ -13,9 +13,12 @@ Two modes, chosen with ``AUTH_MODE``:
   can act for any tenant, so this mode is refused when
   ``ENVIRONMENT=production``.
 
-Authorization is the tenant boundary: once authenticated, a principal can
-reach the data of its tenant and nothing else. Every route that reads or
-changes tenant data takes the tenant from the principal.
+Authorization has two parts. The tenant boundary: once authenticated, a
+principal can reach the data of its tenant and nothing else, because every
+route that reads or changes tenant data takes the tenant from the principal.
+And the role (:mod:`.rbac`): what the principal may do within its tenant.
+An API key carries the role it was created with; the shared key is
+``admin``.
 """
 
 from __future__ import annotations
@@ -26,6 +29,7 @@ from typing import Literal
 from pydantic import BaseModel, SecretStr
 
 from .api_keys import APIKeyStore, KeyRejectedError
+from .rbac import Permission, Role, allows
 
 AuthMode = Literal["shared_key", "api_keys"]
 
@@ -40,6 +44,11 @@ class Principal(BaseModel):
     #: Tenant the caller acts for. ``None`` only in shared-key mode without ``X-Tenant-ID``.
     tenant_id: str | None
     method: AuthMode
+    #: What the principal may do in its tenant (see app.security.rbac).
+    role: Role = Role.ADMIN
+
+    def can(self, permission: Permission) -> bool:
+        return allows(self.role, permission)
 
 
 class AuthenticationError(Exception):
@@ -87,7 +96,9 @@ class Authenticator:
         if self.mode == "shared_key":
             if not hmac.compare_digest(token.encode(), self._shared):
                 raise AuthenticationError("invalid_key")
-            return Principal(id="shared-key", name="api", tenant_id=tenant, method="shared_key")
+            return Principal(
+                id="shared-key", name="api", tenant_id=tenant, method="shared_key", role=Role.ADMIN
+            )
 
         assert self._keys is not None  # noqa: S101 - checked in __init__
         try:
@@ -95,7 +106,11 @@ class Authenticator:
         except KeyRejectedError as exc:
             raise AuthenticationError(exc.reason, exc.key_id) from None
         principal = Principal(
-            id=f"key:{key.id}", name=key.name, tenant_id=key.tenant_id, method="api_keys"
+            id=f"key:{key.id}",
+            name=key.name,
+            tenant_id=key.tenant_id,
+            method="api_keys",
+            role=key.role,
         )
         if tenant is not None and tenant != key.tenant_id:
             raise TenantMismatchError(principal, tenant)
