@@ -674,12 +674,4 @@ KoreAI is being developed around the following principles:
 6. **Observability:** AI execution should be inspectable, measurable, and auditable.
 7. **Practical engineering:** Prioritize reliable functionality over unnecessary architectural complexity.
 
-## Contributing
 
-Contributions, bug reports, and feature proposals are welcome.
-
-For larger changes, please open an issue before submitting a pull request so the proposed implementation can be discussed.
-
-## License
-
-KoreAI is released under the [MIT License](LICENSE).
