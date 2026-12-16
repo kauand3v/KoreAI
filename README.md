@@ -230,56 +230,25 @@ flowchart TB
 7. The orchestration engine consolidates the results.
 8. The final response is returned through the gateway as JSON or a streamed response.
 
-> The diagram above reflects the current implementation. The target platform architecture additionally introduces a dedicated Control Center, Slack integration, an explicit Reviewer stage, and a consolidated FastAPI backend — see the roadmap and target structure below.
+> The diagram above describes the intended platform architecture. It is **not implemented yet**: today the repository contains a FastAPI backend skeleton and experimental prototypes (see [Current Features](#current-features) and [Development Status](#development-status)). The target platform additionally introduces a dedicated Control Center, Slack integration, an explicit Reviewer stage, and a consolidated FastAPI backend — see the roadmap and target structure below.
 
 ## Current Features
 
-> This section should contain only functionality merged into the `main` branch.
+> This section lists only functionality that is implemented and covered by tests. Anything else in this document is planned.
 
-### Agent Orchestration
+### Backend (`backend/`)
 
-- Role-based agents built on an abstract `BaseAgent`.
-- Researcher, Coder, Analyst, and Creative agent roles.
-- Custom agents through subclassing.
-- Per-agent system prompts and tool permissions.
-- Task planning and dispatching.
-- Concurrent agent execution using `asyncio`.
+- Python package `koreai-backend` (`backend/pyproject.toml`, Python 3.11+), installable with `pip install -e ".[dev]"`.
+- FastAPI application built by an app factory (`app.main:create_app`, instance `app.main:app`).
+- `GET /health` liveness endpoint returning service name, version, environment and timestamp.
+- Settings loaded from environment variables and an optional `.env` file (Pydantic Settings).
+- Request timing middleware: logs each request and returns its duration in the `X-Process-Time-Ms` header.
+- Package layout from the target structure (`api`, `core`, `agents`, `orchestration`, `knowledge`, `memory`, `tools`, `integrations`, `security`, `observability`). Packages for later phases are documented placeholders with no functionality.
+- Smoke tests with `pytest` for the health endpoint, settings and package layout.
 
-### Memory and Retrieval
+### Not implemented yet
 
-- Short-term conversation memory with TTL.
-- User facts stored in Redis.
-- Document retrieval through Qdrant embeddings.
-- Tenant-scoped retrieval using payload filtering.
-
-### Tool Integration
-
-- Centralized tool registry.
-- Python function registration through a `@tool` decorator.
-- JSON Schema tool definitions.
-- REST endpoint integration.
-- Read-only SQL tool support.
-
-### Code Execution
-
-- Sandboxed code execution.
-- Execution time limits.
-- Resource constraints.
-
-### LLM Integration
-
-- Multi-provider LLM abstraction.
-- Configurable default model.
-- Fallback model configuration.
-- Centralized provider integration.
-
-### API and Access Control
-
-- Node.js and TypeScript API Gateway.
-- JWT authentication.
-- Rate limiting.
-- REST API.
-- WebSocket interface.
+Agent orchestration, specialized agents, memory, retrieval, tool registry, sandboxed code execution, authentication, rate limiting, the API gateway and the WebSocket interface are **planned**, not implemented. See the [Roadmap](#roadmap).
 
 ## Tech Stack
 
@@ -295,7 +264,7 @@ flowchart TB
 | Code Isolation | gVisor | Isolated code execution environment |
 | Infrastructure | Docker, Docker Compose | Reproducible deployment |
 
-> Technology choices will evolve as implementation and performance requirements become clearer. Planned additions include FastAPI, SQLite as an initial persistence layer, Ollama for local model execution, and an optional Go gateway.
+> This table describes the target stack. In use today: Python 3.11+, FastAPI, Pydantic and pytest in `backend/`. Everything else is planned or exists only in prototypes. Technology choices will evolve as implementation and performance requirements become clearer. Planned additions include SQLite as an initial persistence layer, Ollama for local model execution, and an optional Go gateway.
 
 ## Initial Use Case: Document Intelligence
 
@@ -315,12 +284,11 @@ This initial use case provides a concrete environment for developing and testing
 
 ## Quick Start
 
+What runs today is the FastAPI backend. Instructions for the Control Center, Docker Compose and the full stack will be added here as those parts land.
+
 ### Prerequisites
 
-- Docker and Docker Compose.
 - Python 3.11 or newer.
-- Node.js 20 or newer.
-- At least one supported LLM provider API key.
 
 ### 1. Clone the repository
 
@@ -329,42 +297,11 @@ git clone https://github.com/kauand3v/KoreAI.git
 cd KoreAI
 ```
 
-### 2. Configure environment variables
-
-Linux and macOS:
+### 2. Install and start the backend
 
 ```bash
-cp .env.example .env
-```
-
-Windows PowerShell:
-
-```powershell
-Copy-Item .env.example .env
-```
-
-Edit `.env` and configure your provider credentials and service settings.
-
-### 3. Start the infrastructure
-
-```bash
-docker compose -f infrastructure/docker-compose.dev.yml up -d
-```
-
-Check service status:
-
-```bash
-docker compose -f infrastructure/docker-compose.dev.yml ps
-```
-
-### 4. Start the Python orchestration core
-
-Open a new terminal from the repository root:
-
-```bash
-cd core
-
-python -m venv venv
+cd backend
+python -m venv .venv
 ```
 
 Activate the environment.
@@ -372,74 +309,55 @@ Activate the environment.
 Linux and macOS:
 
 ```bash
-source venv/bin/activate
+source .venv/bin/activate
 ```
 
 Windows PowerShell:
 
 ```powershell
-.\venv\Scripts\Activate.ps1
+.\.venv\Scripts\Activate.ps1
 ```
 
-Install dependencies and start the core:
+Install and run:
 
 ```bash
-pip install -r requirements.txt
-python main.py
+pip install -e ".[dev]"
+uvicorn app.main:app --reload --port 8000
 ```
 
-### 5. Start the API Gateway
-
-Open another terminal from the repository root:
+### 3. Check that it is up
 
 ```bash
-cd api
-npm install
-npm run dev
+curl http://localhost:8000/health
 ```
 
-### 6. Start the Web UI (optional)
+```json
+{"status": "ok", "service": "koreai-backend", "version": "0.1.0", "environment": "development", "timestamp": "..."}
+```
 
-Open another terminal from the repository root:
+Interactive API docs are served at <http://localhost:8000/docs>.
+
+### 4. Run the tests
 
 ```bash
-cd web
-npm install
-npm run dev
+pytest
+ruff check .
 ```
 
-The web application should be accessible at:
-
-```text
-http://localhost:3000
-```
-
-### 7. Send a test request
-
-Once the services are running and you have a valid JWT:
-
-```bash
-curl -X POST http://localhost:3001/api/v1/chat \
-  -H "Content-Type: application/json" \
-  -H "Authorization: Bearer YOUR_JWT" \
-  -d '{"message": "Summarize the key points of our Q2 report.", "stream": false}'
-```
-
-### 8. Stop the infrastructure
-
-Stop the containers while preserving their volumes:
-
-```bash
-docker compose -f infrastructure/docker-compose.dev.yml down
-```
-
-Stop the containers and remove their volumes:
-
-```bash
-docker compose -f infrastructure/docker-compose.dev.yml down -v
-```
+See [`backend/README.md`](backend/README.md) for details.
 
 ## Environment Variables
+
+Used by the backend today:
+
+| Variable | Purpose | Default |
+|---|---|---|
+| `ENVIRONMENT` | `development`, `test` or `production` | `development` |
+| `LOG_LEVEL` | Python log level | `INFO` |
+| `APP_NAME` | Title shown in the OpenAPI docs | `KoreAI` |
+| `SERVICE_NAME` | `service` field of `/health` | `koreai-backend` |
+
+Planned (not read by any code yet):
 
 | Variable | Purpose | Default |
 |---|---|---|
@@ -448,7 +366,7 @@ docker compose -f infrastructure/docker-compose.dev.yml down -v
 | `GOOGLE_API_KEY` | Google provider credentials | None |
 | `DEFAULT_MODEL` | Default LLM selection | Configurable |
 | `FALLBACK_MODEL` | Fallback LLM selection | Configurable |
-| `DATABASE_URL` | PostgreSQL connection | Local development configuration |
+| `DATABASE_URL` | Database connection | Local development configuration |
 | `REDIS_URL` | Redis connection | `redis://localhost:6379` |
 | `QDRANT_URL` | Qdrant connection | `http://localhost:6333` |
 | `MAX_PARALLEL_AGENTS` | Maximum concurrent agents | `5` |
@@ -463,8 +381,8 @@ KoreAI is being developed incrementally. The following capabilities are planned 
 ### Phase 1 — Foundation
 
 - [ ] Consolidate repository architecture.
-- [ ] Establish Python packaging and backend structure.
-- [ ] Implement FastAPI application.
+- [x] Establish Python packaging and backend structure.
+- [x] Implement FastAPI application (app factory and `/health`).
 - [ ] Implement model provider abstraction.
 - [ ] Establish automated testing and CI.
 - [ ] Create the initial Control Center.
@@ -541,16 +459,15 @@ The current repository organization:
 
 ```text
 KoreAI/
-├── api/                # Node.js + TypeScript API Gateway
-├── core/               # Python orchestration engine
-│   ├── agents/         # Specialized agents
-│   ├── memory/         # Memory and retrieval
-│   ├── tools/          # Tool registry and integrations
-│   └── ...
-├── web/                # Next.js frontend
-├── infrastructure/     # Docker Compose and deployment files
-├── docs/               # Project documentation
-├── .env.example
+├── backend/            # FastAPI backend (Phase 1 skeleton, see backend/README.md)
+│   ├── app/            # api, core, observability + placeholders for later phases
+│   ├── tests/          # pytest smoke tests
+│   └── pyproject.toml
+├── frontend/           # Next.js prototype (dashboard, charts, policy form)
+├── prototypes/         # Experimental prototypes, not wired into the backend
+│   ├── kore-ai/        # proxy, .kore policy parser, Go proxy, Guardian security modules
+│   └── docker/         # early Docker/Redis files
+├── .gitignore
 └── README.md
 ```
 
@@ -606,7 +523,21 @@ The internal structure may evolve as the project develops.
 
 ## Development Status
 
-KoreAI is currently in pre-alpha development. The repository contains experimental implementations and architectural prototypes across Python, Go, and TypeScript. The target architecture described in this document is not yet fully implemented or integrated.
+KoreAI is currently in pre-alpha development. The target architecture described in this document is not yet fully implemented or integrated.
+
+**Consolidated so far:** the `backend/` package is the foundation that new Python code builds on. From the prototypes, the request timing middleware of the `kore-ai/proxy` prototype was migrated to `backend/app/observability/`.
+
+**Prototypes (`prototypes/`):** the earlier `prototypes/kore-ai/` and `docker/` folders were moved there unchanged. They are kept for reference and are not imported by the backend. Their state as of this consolidation:
+
+| Prototype | State | Plan |
+|---|---|---|
+| `prototypes/kore-ai/proxy/` (FastAPI) | Runs; health endpoint and request logging superseded by `backend/`. | Tenant header check to be revisited with authentication (Phase 5). |
+| `prototypes/kore-ai/kore-ai/security/*.py` | Tenant registry and Guardian policy validator, self-contained. | Candidates for `backend/app/security/` in Phase 5. |
+| `prototypes/kore-ai/kore-ai/kore-ai/parser/` | `.kore` route-policy lexer/parser; `lexer.py` has indentation errors and does not import. | Not in the KoreAI.txt roadmap; kept for reference only. |
+| `prototypes/kore-ai/kore-ai/engine.py`, `interface/` | Import modules that do not exist (`kore_ai.*`, `engine.*`). | Not runnable; kept for reference only. |
+| `prototypes/kore-ai/**/*.go` | Go proxy, cache, circuit breaker, security middleware. | Input for the optional Go gateway evaluation (Phase 6). |
+| `prototypes/kore-ai/tests/test.py` | Imports a missing `engine` package; does not run. | Superseded by `backend/tests/`. |
+| `prototypes/docker/` | `redis.conf` contains Compose YAML; `grafana-dashboard.json` is an editor error dump. | To be replaced by `infrastructure/`. |
 
 The immediate engineering priority is to consolidate the existing codebase, establish a reliable core, and deliver a working end-to-end agent workflow. Features described as planned or targeted must not be interpreted as production-ready functionality.
 

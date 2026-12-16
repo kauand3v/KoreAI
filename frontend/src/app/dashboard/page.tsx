@@ -12,7 +12,10 @@ export default function DashboardPage() {
   useTelemetry(); // starts the telemetry simulation
 
   return (
-    <DashboardShell title="Overview">
+    <DashboardShell
+      title="Prototype dashboard"
+      description="Experimental prototype carried over from the earlier codebase. All values here are simulated and not connected to the backend."
+    >
       <div className="space-y-6">
         <GuardianStatus />
         <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
