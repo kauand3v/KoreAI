@@ -1,0 +1,68 @@
+"""Errors raised by the LLM provider layer.
+
+``retryable`` tells the router whether trying another model can help:
+outages, timeouts, rate limits and authentication problems are specific to
+one provider, while an invalid request would fail everywhere.
+"""
+
+from __future__ import annotations
+
+
+class LLMError(Exception):
+    """Base class for every error raised by the LLM layer."""
+
+
+class ConfigurationError(LLMError):
+    """Invalid model reference, unknown provider or missing credentials."""
+
+
+class ProviderError(LLMError):
+    retryable: bool = True
+
+    def __init__(self, provider: str, message: str, *, status_code: int | None = None):
+        self.provider = provider
+        self.status_code = status_code
+        super().__init__(f"[{provider}] {message}")
+
+
+class ProviderUnavailableError(ProviderError):
+    """Network failure, timeout or 5xx response."""
+
+
+class RateLimitError(ProviderError):
+    """HTTP 429 from the provider."""
+
+
+class AuthenticationError(ProviderError):
+    """HTTP 401/403: credentials are missing or rejected."""
+
+
+class InvalidRequestError(ProviderError):
+    """HTTP 4xx caused by the request itself; another model will not fix it."""
+
+    retryable = False
+
+
+class ProviderResponseError(ProviderError):
+    """The provider answered, but the payload could not be understood."""
+
+
+class AllModelsFailedError(LLMError):
+    """Every model in the primary + fallback chain failed."""
+
+    def __init__(self, errors: list[tuple[str, ProviderError]]):
+        self.errors = errors
+        detail = "; ".join(f"{model}: {err}" for model, err in errors)
+        super().__init__(f"all models failed: {detail}")
+
+
+def error_for_status(provider: str, status_code: int, body: str) -> ProviderError:
+    """Map an HTTP error status to the matching ``ProviderError`` subclass."""
+    message = f"HTTP {status_code}: {body[:500]}"
+    if status_code in (401, 403):
+        return AuthenticationError(provider, message, status_code=status_code)
+    if status_code == 429:
+        return RateLimitError(provider, message, status_code=status_code)
+    if status_code >= 500:
+        return ProviderUnavailableError(provider, message, status_code=status_code)
+    return InvalidRequestError(provider, message, status_code=status_code)

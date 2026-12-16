@@ -1,0 +1,132 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    name: Backend (lint + tests, Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v7
+
+      # The backend package lands in a parallel branch. Until it exists on the
+      # checked-out ref, report the job as skipped instead of failing.
+      - name: Check for backend package
+        id: present
+        working-directory: .
+        run: |
+          if [ -f backend/pyproject.toml ]; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "found=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::backend/pyproject.toml not found, skipping backend checks"
+          fi
+
+      - uses: actions/setup-python@v7
+        if: steps.present.outputs.found == 'true'
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: backend/pyproject.toml
+
+      - name: Install
+        if: steps.present.outputs.found == 'true'
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Ruff lint
+        if: steps.present.outputs.found == 'true'
+        run: ruff check .
+
+      - name: Ruff format check
+        if: steps.present.outputs.found == 'true'
+        run: ruff format --check .
+
+      - name: Pytest
+        if: steps.present.outputs.found == 'true'
+        run: pytest -q
+
+  frontend:
+    name: Frontend (lint + typecheck + test + build)
+    runs-on: ubuntu-latest
+    env:
+      NEXT_TELEMETRY_DISABLED: "1"
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check for lockfile
+        id: present
+        working-directory: .
+        run: |
+          if [ -f frontend/package-lock.json ]; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "found=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::frontend/package-lock.json not found, skipping frontend checks"
+          fi
+
+      - uses: actions/setup-node@v7
+        if: steps.present.outputs.found == 'true'
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install
+        if: steps.present.outputs.found == 'true'
+        run: npm ci
+
+      - name: Lint
+        if: steps.present.outputs.found == 'true'
+        run: npm run lint
+
+      - name: Typecheck
+        if: steps.present.outputs.found == 'true'
+        run: npm run typecheck --if-present
+
+      - name: Test
+        if: steps.present.outputs.found == 'true'
+        run: npm test --if-present
+
+      - name: Build
+        if: steps.present.outputs.found == 'true'
+        run: npm run build
+
+  compose:
+    name: Docker (compose config + image builds)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Validate compose file
+        run: docker compose -f infrastructure/compose/docker-compose.yml config --quiet
+
+      - name: Build backend image
+        if: hashFiles('backend/pyproject.toml') != ''
+        run: docker compose -f infrastructure/compose/docker-compose.yml build backend
+
+      - name: Build frontend image
+        if: hashFiles('frontend/package-lock.json') != ''
+        run: docker compose -f infrastructure/compose/docker-compose.yml build frontend
