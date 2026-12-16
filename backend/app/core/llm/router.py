@@ -188,7 +188,8 @@ class ModelRouter:
         skipped: list[str] = []
         attempt = 0
         for ref in chain:
-            if self.breakers is not None and not self.breakers.acquire(ref):
+            ticket = self.breakers.acquire(ref) if self.breakers is not None else None
+            if self.breakers is not None and ticket is None:
                 wait = self.breakers.retry_in(ref)
                 skipped.append(str(ref))
                 errors.append(
@@ -232,9 +233,9 @@ class ModelRouter:
                     )
                     if self.breakers is not None:
                         if exc.retryable:
-                            self.breakers.failure(ref)
+                            self.breakers.failure(ref, ticket)
                         else:
-                            self.breakers.release(ref)
+                            self.breakers.release(ref, ticket)
                     if not exc.retryable:
                         raise
                     errors.append((str(ref), exc))
@@ -242,11 +243,11 @@ class ModelRouter:
                 except BaseException:
                     # Cancelled, or an adapter bug: says nothing about the model.
                     if self.breakers is not None:
-                        self.breakers.release(ref)
+                        self.breakers.release(ref, ticket)
                     raise
 
                 if self.breakers is not None:
-                    self.breakers.success(ref)
+                    self.breakers.success(ref, ticket)
                 elapsed = time.perf_counter() - started
                 usage = response.usage
                 attempt_span.set(

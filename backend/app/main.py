@@ -15,7 +15,7 @@ from app.api.router import api_router
 from app.api.routes import audit, conversations, knowledge, runs, slack, tools, usage
 from app.api.routes import metrics as metrics_routes
 from app.core.config import Settings, get_settings
-from app.core.lifecycle import ReadinessCheck
+from app.core.lifecycle import ReadinessCheck, stop_accepting_on_signal
 from app.core.logging import configure_logging
 from app.integrations.slack import SlackIntegration
 from app.knowledge import KnowledgeService
@@ -53,6 +53,9 @@ class Services:
     #: Waits up to the given seconds for runs and ingestions in progress
     #: (Phase 6: graceful shutdown); called before ``close``.
     drain: Callable[[float], Awaitable[None]] | None = None
+    #: Refuses new runs and uploads at once, without waiting; called as soon
+    #: as a shutdown signal arrives (Phase 6: graceful shutdown).
+    stop_accepting: Callable[[], None] | None = None
     #: Dependencies checked by GET /ready, by name.
     checks: dict[str, ReadinessCheck] = field(default_factory=dict)
 
@@ -248,6 +251,11 @@ def default_services(settings: Settings, metrics: Metrics | None = None) -> Serv
             await cache_backend.aclose()
         db.close()
 
+    def stop_accepting() -> None:
+        orchestrator.accepting = False
+        if knowledge_service is not None:
+            knowledge_service.accepting = False
+
     async def drain(grace_seconds: float) -> None:
         work = [orchestrator.drain(grace_seconds)]
         if knowledge_service is not None:
@@ -255,7 +263,10 @@ def default_services(settings: Settings, metrics: Metrics | None = None) -> Serv
         await asyncio.gather(*work)
 
     async def check_database() -> None:
-        db.query_one("SELECT 1")
+        # Reads the schema page, so the file itself must be readable. In a
+        # thread: a lock held elsewhere (busy_timeout is 5 s) must not stall
+        # the event loop past the readiness check's time limit.
+        await asyncio.to_thread(db.query_one, "SELECT count(*) FROM sqlite_master")
 
     checks = {"database": ReadinessCheck(check_database, required=True)}
     if cache_backend is not None:
@@ -274,6 +285,7 @@ def default_services(settings: Settings, metrics: Metrics | None = None) -> Serv
         audit=audit_log,
         usage=usage_meter,
         drain=drain,
+        stop_accepting=stop_accepting,
         checks=checks,
     )
 
@@ -299,9 +311,16 @@ def create_app(
         app.state.metrics = metrics_registry
         app.state.readiness_checks = {}
         app.state.draining = False
+
+        def begin_draining(stop: Callable[[], None] | None = None) -> None:
+            app.state.draining = True
+            if stop is not None:
+                stop()
+
         if not settings.runs_api_enabled:
             app.state.started = True
-            yield
+            with stop_accepting_on_signal(begin_draining):
+                yield
             app.state.draining = True
             return
         services = services_factory(settings)
@@ -322,7 +341,10 @@ def create_app(
         app.state.readiness_checks = services.checks
         app.state.started = True
         try:
-            yield
+            # From the shutdown signal on, new work is refused while uvicorn
+            # finishes the requests already open (see app.core.lifecycle).
+            with stop_accepting_on_signal(lambda: begin_draining(services.stop_accepting)):
+                yield
         finally:
             app.state.draining = True
             try:

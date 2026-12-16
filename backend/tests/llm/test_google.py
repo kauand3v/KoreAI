@@ -231,20 +231,42 @@ def test_http_errors_map_to_provider_errors(status, error):
         asyncio.run(provider(handler).chat(ask(), "m"))
 
 
-def test_a_blocked_prompt_is_a_response_error_with_the_reason():
+def test_a_blocked_prompt_is_refused_as_an_invalid_request():
+    # A refusal of this prompt says nothing about the model's health: no
+    # fallback, and the circuit breaker does not count it.
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json={"promptFeedback": {"blockReason": "SAFETY"}})
 
-    with pytest.raises(ProviderResponseError, match="SAFETY"):
+    with pytest.raises(InvalidRequestError, match="prompt blocked: SAFETY") as caught:
         asyncio.run(provider(handler).chat(ask(), "m"))
+    assert not caught.value.retryable
 
 
-def test_an_empty_answer_stopped_for_another_reason_is_a_response_error():
+def test_no_candidates_without_a_block_reason_is_a_response_error():
     def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json=answer([], finish="SAFETY"))
+        return httpx.Response(200, json={"candidates": []})
 
-    with pytest.raises(ProviderResponseError, match="SAFETY"):
+    with pytest.raises(ProviderResponseError, match="no candidates"):
         asyncio.run(provider(handler).chat(ask(), "m"))
+
+
+@pytest.mark.parametrize("finish", ["SAFETY", "RECITATION", "PROHIBITED_CONTENT", "SPII"])
+def test_an_empty_answer_refused_for_its_content_is_an_invalid_request(finish):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=answer([], finish=finish))
+
+    with pytest.raises(InvalidRequestError, match=finish):
+        asyncio.run(provider(handler).chat(ask(), "m"))
+
+
+@pytest.mark.parametrize("finish", ["MAX_TOKENS", "OTHER", "MALFORMED_FUNCTION_CALL"])
+def test_an_empty_answer_stopped_for_another_reason_is_a_response_error(finish):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=answer([], finish=finish))
+
+    with pytest.raises(ProviderResponseError, match=finish) as caught:
+        asyncio.run(provider(handler).chat(ask(), "m"))
+    assert caught.value.retryable
 
 
 @pytest.mark.parametrize(

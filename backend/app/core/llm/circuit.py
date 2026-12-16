@@ -17,6 +17,13 @@ Errors caused by the request itself (``InvalidRequestError``) say nothing
 about the model's health and are not counted. Breakers live in the process:
 each backend instance learns about failures by itself.
 
+:meth:`CircuitBreakers.acquire` hands out a :class:`Ticket` for each call it
+lets through, and the outcome is reported with that ticket. A call that was
+already in flight when the breaker changed state (a provider timeout can be
+longer than the cooldown) holds a ticket from an earlier state: its outcome
+is ignored, so it can neither close or reopen the breaker nor free the probe
+slot of a half-open breaker.
+
 The idea comes from the experimental Go gateway
 (``prototypes/kore-ai/.../proxy/circuitbreaker.go``), with one breaker per
 model instead of one for a primary/fallback pair, and a single probe.
@@ -39,12 +46,26 @@ class CircuitState(enum.StrEnum):
     HALF_OPEN = "half_open"
 
 
+@dataclass(frozen=True)
+class Ticket:
+    """Permission for one call, from :meth:`CircuitBreakers.acquire`.
+
+    ``generation`` is the breaker's state change count when the call was let
+    through; ``probe`` marks the single call allowed by a half-open breaker.
+    """
+
+    generation: int
+    probe: bool = False
+
+
 @dataclass
 class _Breaker:
     state: CircuitState = CircuitState.CLOSED
     failures: int = 0
     opened_at: float = 0.0
     probing: bool = False
+    #: Incremented on every state change; tickets from older ones are stale.
+    generation: int = 0
 
 
 class CircuitBreakers:
@@ -79,41 +100,51 @@ class CircuitBreakers:
                 return CircuitState.HALF_OPEN
             return breaker.state
 
-    def acquire(self, ref: ModelRef) -> bool:
-        """Whether a call to ``ref`` may go out now. ``True`` for a half-open
-        breaker makes this call the probe: report its outcome with
-        :meth:`success`, :meth:`failure` or :meth:`release`."""
-        changed = None
-        with self._lock:
-            breaker = self._breakers.get(str(ref))
-            if breaker is None or breaker.state is CircuitState.CLOSED:
-                return True
-            if breaker.state is CircuitState.OPEN:
-                if not self._cooled_down(breaker):
-                    return False
-                breaker.state = changed = CircuitState.HALF_OPEN
-            if breaker.probing:
-                allowed = False
-            else:
-                breaker.probing = allowed = True
-        self._notify(ref, changed)
-        return allowed
-
-    def success(self, ref: ModelRef) -> None:
-        changed = None
-        with self._lock:
-            breaker = self._breakers.get(str(ref))
-            if breaker is None:
-                return
-            if breaker.state is not CircuitState.CLOSED:
-                changed = CircuitState.CLOSED
-            self._breakers[str(ref)] = _Breaker()
-        self._notify(ref, changed)
-
-    def failure(self, ref: ModelRef) -> None:
+    def acquire(self, ref: ModelRef) -> Ticket | None:
+        """A ticket if a call to ``ref`` may go out now, else ``None``. For a
+        half-open breaker the ticket makes this call the probe. Report the
+        outcome with :meth:`success`, :meth:`failure` or :meth:`release`,
+        passing the ticket."""
         changed = None
         with self._lock:
             breaker = self._breakers.setdefault(str(ref), _Breaker())
+            if breaker.state is CircuitState.CLOSED:
+                return Ticket(breaker.generation)
+            if breaker.state is CircuitState.OPEN:
+                if not self._cooled_down(breaker):
+                    return None
+                breaker.state = changed = CircuitState.HALF_OPEN
+                breaker.generation += 1
+            if breaker.probing:
+                ticket = None
+            else:
+                breaker.probing = True
+                ticket = Ticket(breaker.generation, probe=True)
+        self._notify(ref, changed)
+        return ticket
+
+    def success(self, ref: ModelRef, ticket: Ticket | None = None) -> None:
+        """The call answered: the breaker closes and its failures reset."""
+        changed = None
+        with self._lock:
+            breaker = self._breakers.get(str(ref))
+            if breaker is None or self._stale(breaker, ticket):
+                return
+            if breaker.state is not CircuitState.CLOSED:
+                changed = CircuitState.CLOSED
+                breaker.generation += 1
+            breaker.state = CircuitState.CLOSED
+            breaker.failures = 0
+            breaker.probing = False
+        self._notify(ref, changed)
+
+    def failure(self, ref: ModelRef, ticket: Ticket | None = None) -> None:
+        """The call failed in a way another model could avoid."""
+        changed = None
+        with self._lock:
+            breaker = self._breakers.setdefault(str(ref), _Breaker())
+            if self._stale(breaker, ticket):
+                return
             breaker.failures += 1
             breaker.probing = False
             if breaker.state is CircuitState.HALF_OPEN or (
@@ -121,14 +152,17 @@ class CircuitBreakers:
             ):
                 breaker.state = changed = CircuitState.OPEN
                 breaker.opened_at = self._clock()
+                breaker.generation += 1
         self._notify(ref, changed)
 
-    def release(self, ref: ModelRef) -> None:
+    def release(self, ref: ModelRef, ticket: Ticket | None = None) -> None:
         """The call ended without telling anything about the model (e.g. it
-        was cancelled): a probe slot it held is freed for the next call."""
+        was cancelled): the probe slot it held, if any, is freed."""
         with self._lock:
             breaker = self._breakers.get(str(ref))
-            if breaker is not None:
+            if breaker is None or self._stale(breaker, ticket):
+                return
+            if ticket is None or ticket.probe:
                 breaker.probing = False
 
     def retry_in(self, ref: ModelRef) -> float:
@@ -138,6 +172,11 @@ class CircuitBreakers:
             if breaker is None or breaker.state is not CircuitState.OPEN:
                 return 0.0
             return max(0.0, breaker.opened_at + self.cooldown_seconds - self._clock())
+
+    @staticmethod
+    def _stale(breaker: _Breaker, ticket: Ticket | None) -> bool:
+        # No ticket: a direct report (tests, tools), applied to the current state.
+        return ticket is not None and ticket.generation != breaker.generation
 
     def _cooled_down(self, breaker: _Breaker) -> bool:
         return self._clock() - breaker.opened_at >= self.cooldown_seconds

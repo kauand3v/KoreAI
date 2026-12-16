@@ -169,6 +169,62 @@ def test_a_released_probe_lets_the_next_call_probe():
     assert breakers.acquire(model)
 
 
+def test_calls_in_flight_before_the_breaker_opened_do_not_touch_the_probe():
+    # A provider timeout (60 s by default) can outlast the cooldown: calls let
+    # through while the breaker was closed may end while it is half open.
+    clock = Clock()
+    changes = []
+    breakers = CircuitBreakers(1, 10, clock=clock, on_change=lambda r, s: changes.append(s))
+    model = ref("openai/m")
+    slow_ok, slow_failing, slow_cancelled = (breakers.acquire(model) for _ in range(3))
+    breakers.failure(model, breakers.acquire(model))
+    clock.now += 10
+    probe = breakers.acquire(model)
+    assert probe.probe and not slow_ok.probe
+
+    breakers.release(model, slow_cancelled)  # must not free the probe slot
+    assert breakers.acquire(model) is None
+    breakers.failure(model, slow_failing)  # must not reopen the breaker
+    breakers.success(model, slow_ok)  # must not close it either
+    assert breakers.state(model) is CircuitState.HALF_OPEN
+    assert breakers.retry_in(model) == 0
+
+    breakers.success(model, probe)
+    assert breakers.state(model) is CircuitState.CLOSED
+    assert changes == [CircuitState.OPEN, CircuitState.HALF_OPEN, CircuitState.CLOSED]
+
+
+def test_a_stale_failure_does_not_count_after_the_breaker_closed_again():
+    clock = Clock()
+    breakers = CircuitBreakers(1, 10, clock=clock)
+    model = ref("openai/m")
+    old = breakers.acquire(model)
+    breakers.failure(model, breakers.acquire(model))
+    clock.now += 10
+    breakers.success(model, breakers.acquire(model))
+    breakers.failure(model, old)  # from before the breaker opened
+    assert breakers.state(model) is CircuitState.CLOSED
+
+
+def test_the_router_reports_outcomes_with_the_ticket_of_the_call():
+    clock = Clock()
+    breakers = CircuitBreakers(1, 10, clock=clock)
+    primary = Flaky("openai")
+    router = ModelRouter(
+        ProviderRegistry([primary, Flaky("ollama", down=False)]),
+        "openai/m",
+        ["ollama/m"],
+        breakers=breakers,
+    )
+    request = ChatRequest(messages=[{"role": "user", "content": "hi"}])
+    asyncio.run(router.chat(request))
+    assert breakers.state(ref("openai/m")) is CircuitState.OPEN
+    clock.now += 10
+    primary.down = False
+    assert asyncio.run(router.chat(request)).provider == "openai"  # the probe
+    assert breakers.state(ref("openai/m")) is CircuitState.CLOSED
+
+
 def test_a_success_resets_the_failure_count():
     breakers = CircuitBreakers(2, 10, clock=Clock())
     model = ref("openai/m")

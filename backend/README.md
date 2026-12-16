@@ -891,13 +891,15 @@ placeholder Google documents for that case.
 ### Readiness and graceful shutdown
 
 `GET /ready` (below) tells a load balancer or orchestrator whether to send
-traffic. On shutdown (SIGTERM), uvicorn stops accepting connections and
-finishes open requests (the Docker image limits that to 10 seconds with
-`UVICORN_TIMEOUT_GRACEFUL_SHUTDOWN`), then the backend drains: `/ready`
-answers `draining`, new runs, resumes and document uploads are refused with
-503 (Slack mentions get the busy reply), and runs and ingestion in progress
-get `SHUTDOWN_GRACE_SECONDS` to finish. Whatever is left is cancelled; runs
-cancelled that way are marked failed at the next start and can be resumed.
+traffic. On shutdown (SIGTERM or SIGINT), the backend first stops taking new
+work: `/ready` answers `draining`, and new runs, resumes and document uploads
+are refused with 503 (Slack mentions get the busy reply). Uvicorn then stops
+accepting connections and finishes the requests already open (the Docker
+image limits that to 10 seconds with `UVICORN_TIMEOUT_GRACEFUL_SHUTDOWN`), and
+runs and ingestion in progress get `SHUTDOWN_GRACE_SECONDS` to finish.
+Whatever is left is cancelled; runs cancelled that way are marked failed at
+the next start and can be resumed. (The first step chains onto uvicorn's
+signal handler, `app.core.lifecycle.stop_accepting_on_signal`.)
 
 ### Backups (`app/core/backup.py`)
 
@@ -906,8 +908,9 @@ python -m app.core.backup /data/backups/koreai-2026-12-16.db   # --db PATH, defa
 ```
 
 It copies the database with SQLite's online backup, so the backend can keep
-running, checks the copy with `PRAGMA integrity_check`, and refuses to
-overwrite an existing file. Restoring, and the rest of running KoreAI in
+running, checks the copy with `PRAGMA integrity_check` under a temporary name,
+and only then publishes it under the name asked for, never replacing an
+existing file: a failed backup leaves nothing behind. Restoring, and the rest of running KoreAI in
 production: [docs/deployment.md](../docs/deployment.md).
 
 ### Tests
@@ -952,7 +955,7 @@ once, each with a 2 second limit, and never shows error details.
 | --- | --- | --- |
 | `ready` | 200 | Every check passed |
 | `degraded` | 200 | An optional check (`cache`, `vector_store`) failed |
-| `not_ready` | 503 | The `database` check failed |
+| `not_ready` | 503 | The `database` check (a read of the SQLite schema) failed |
 | `starting` / `draining` | 503 | Before startup completes / during shutdown |
 
 ```json

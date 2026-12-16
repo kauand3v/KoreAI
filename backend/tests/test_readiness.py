@@ -1,13 +1,16 @@
 """Phase 6 reliability: GET /ready and graceful shutdown (no network)."""
 
 import asyncio
+import signal
+import threading
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
 from app.agents import AgentRegistry, ReviewerAgent
 from app.core.config import Settings
-from app.core.lifecycle import ReadinessCheck, ShuttingDownError
+from app.core.lifecycle import ReadinessCheck, ShuttingDownError, stop_accepting_on_signal
 from app.main import Services, create_app
 from app.orchestration import OrchestrationSettings, Orchestrator, Planner, RunStatus
 from tests.runtime.conftest import FakeAgent, ScriptedClient, sleeping
@@ -202,3 +205,72 @@ def test_a_failing_drain_still_closes_the_services():
     with TestClient(create_app(api_settings(), services_factory=factory)):
         pass
     assert closed == [True]
+
+
+# Shutdown signal: new work is refused before uvicorn closes its listeners
+
+
+def test_sigterm_refuses_new_runs_at_once_then_lets_the_server_shut_down():
+    orch = orchestrator()
+    server_calls = []
+
+    def factory(_settings):
+        return Services(
+            orchestrator=orch,
+            close=orch.aclose,
+            drain=orch.drain,
+            stop_accepting=lambda: setattr(orch, "accepting", False),
+        )
+
+    def server_handler(signum, frame):  # stands for uvicorn's own handler
+        server_calls.append(signum)
+
+    app = create_app(api_settings(), services_factory=factory)
+    previous = signal.signal(signal.SIGTERM, server_handler)
+    try:
+
+        async def scenario():
+            transport = httpx.ASGITransport(app=app)
+            async with (
+                app.router.lifespan_context(app),
+                httpx.AsyncClient(transport=transport, base_url="http://test") as client,
+            ):
+                assert (await client.get("/ready")).json()["status"] == "ready"
+                signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
+                assert server_calls == [signal.SIGTERM]
+                ready = await client.get("/ready")
+                run = await client.post("/api/v1/runs", json={"objective": "o"}, headers=HEADERS)
+                return ready, run
+
+        ready, run = asyncio.run(scenario())
+        assert (ready.status_code, ready.json()["status"]) == (503, "draining")
+        assert run.status_code == 503
+        assert signal.getsignal(signal.SIGTERM) is server_handler  # put back
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
+def test_the_signal_hook_needs_a_python_handler_on_the_main_thread():
+    stopped = []
+    previous = signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    try:
+        with stop_accepting_on_signal(lambda: stopped.append(True)):
+            assert signal.getsignal(signal.SIGTERM) is signal.SIG_DFL  # nothing to chain to
+
+        def handler(signum, frame):
+            pass
+
+        signal.signal(signal.SIGTERM, handler)
+        seen = []
+
+        def in_a_thread():
+            with stop_accepting_on_signal(lambda: stopped.append(True)):
+                seen.append(signal.getsignal(signal.SIGTERM))
+
+        thread = threading.Thread(target=in_a_thread)
+        thread.start()
+        thread.join()
+        assert seen == [handler]  # unchanged off the main thread
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+    assert stopped == []

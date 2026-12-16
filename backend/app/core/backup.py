@@ -8,7 +8,9 @@ WAL mode), then checks the copy with ``PRAGMA integrity_check``::
     python -m app.core.backup /backups/koreai-2026-12-16.db [--db /data/koreai.db]
 
 ``--db`` defaults to ``SQLITE_PATH``. The destination must not exist (a
-backup never overwrites another). To restore: stop the backend, replace the
+backup never overwrites another). The copy is written and checked in a hidden
+file next to the destination, then published under its name in one step, so
+a failed or interrupted backup leaves no file there. To restore: stop the backend, replace the
 file at ``SQLITE_PATH`` with the backup (removing any ``-wal`` and ``-shm``
 files next to it), and start the backend again.
 
@@ -19,8 +21,10 @@ as carefully as the database itself.
 from __future__ import annotations
 
 import argparse
+import os
 import sqlite3
 import sys
+import tempfile
 from collections.abc import Sequence
 from pathlib import Path
 from typing import TextIO
@@ -38,21 +42,35 @@ def backup(source: str | Path, destination: str | Path) -> int:
     if destination.exists():
         raise BackupError(f"{destination} already exists; choose a new file")
     destination.parent.mkdir(parents=True, exist_ok=True)
-    src = sqlite3.connect(f"file:{source}?mode=ro", uri=True)
+    fd, name = tempfile.mkstemp(
+        prefix=f".{destination.name}.", suffix=".tmp", dir=destination.parent
+    )
+    os.close(fd)
+    partial = Path(name)
     try:
-        dst = sqlite3.connect(destination)
+        # A file: URI with the path percent-encoded, so "#" or "?" in it stay
+        # part of the file name.
+        src = sqlite3.connect(source.resolve().as_uri() + "?mode=ro", uri=True)
         try:
-            src.backup(dst)
-            dst.execute("PRAGMA journal_mode = DELETE")  # one self-contained file
-            result = dst.execute("PRAGMA integrity_check").fetchone()[0]
+            dst = sqlite3.connect(partial)
+            try:
+                src.backup(dst)
+                dst.execute("PRAGMA journal_mode = DELETE")  # one self-contained file
+                result = dst.execute("PRAGMA integrity_check").fetchone()[0]
+            finally:
+                dst.close()
         finally:
-            dst.close()
+            src.close()
+        if result != "ok":
+            raise BackupError(f"the copy failed its integrity check: {result}")
+        try:
+            os.link(partial, destination)  # atomic, and never replaces a file
+        except FileExistsError:
+            raise BackupError(f"{destination} already exists; choose a new file") from None
+        return destination.stat().st_size
     finally:
-        src.close()
-    if result != "ok":
-        destination.unlink(missing_ok=True)
-        raise BackupError(f"the copy failed its integrity check: {result}")
-    return destination.stat().st_size
+        partial.unlink(missing_ok=True)
+        Path(f"{partial}-journal").unlink(missing_ok=True)
 
 
 def run(argv: Sequence[str] | None = None, *, out: TextIO = sys.stdout) -> int:

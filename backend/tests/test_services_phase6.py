@@ -1,6 +1,7 @@
 """Phase 6 wiring of the default services: routes, breakers, cache, readiness, drain."""
 
 import asyncio
+import threading
 
 import pytest
 
@@ -74,6 +75,36 @@ def test_defaults_have_breakers_no_cache_and_a_database_check(tmp_path):
     assert services.drain is not None
     asyncio.run(services.drain(0))
     assert not services.orchestrator.accepting
+    asyncio.run(services.close())
+
+
+def test_the_database_check_reads_the_file_without_blocking_the_event_loop(tmp_path):
+    services = default_services(settings(tmp_path))
+    db = services.api_keys._db
+    check = services.checks["database"].check
+    held, release = threading.Event(), threading.Event()
+
+    def hold_the_lock():
+        with db._lock:  # e.g. a long write on another thread
+            held.set()
+            release.wait(5)
+
+    async def scenario():
+        holder = threading.Thread(target=hold_the_lock)
+        holder.start()
+        held.wait(5)
+        task = asyncio.create_task(check())
+        ticks = 0
+        for _ in range(5):  # the loop keeps running while the check waits
+            await asyncio.sleep(0.01)
+            ticks += 1
+        assert not task.done()
+        release.set()
+        await task
+        holder.join()
+        return ticks
+
+    assert asyncio.run(scenario()) == 5
     asyncio.run(services.close())
 
 

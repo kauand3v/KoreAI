@@ -76,7 +76,8 @@ What the production stack fixes, whatever `production.env` says:
 `backend_data` volume, the tools file in `config/`, and the Redis cache. The
 backend runs as an unprivileged user on a read-only filesystem (only `/data`
 and `/tmp` are writable). Redis requires a password and keeps nothing on disk;
-Qdrant requires an API key. Neither is published outside the stack's network.
+Qdrant requires an API key; both refuse to start if their secret file is
+empty. Neither is published outside the stack's network.
 
 Keep `KOREAI_VERSION` and `KOREAI_SECRETS_DIR` in the environment of whoever
 runs `docker compose` (for example in a `.env` file next to the compose file,
@@ -103,9 +104,10 @@ docker compose -f docker-compose.prod.yml pull
 docker compose -f docker-compose.prod.yml up -d --wait
 ```
 
-When the old backend stops, it finishes open HTTP requests (up to 10 seconds),
-refuses new runs and document uploads (503 over HTTP, the busy reply in
-Slack), and gives runs and ingestion in progress `SHUTDOWN_GRACE_SECONDS` (default 20) to finish. Runs
+When the old backend gets the stop signal, it refuses new runs and document
+uploads at once (503 over HTTP, the busy reply in Slack), finishes the HTTP
+requests already open (up to 10 seconds), and gives runs and ingestion in
+progress `SHUTDOWN_GRACE_SECONDS` (default 20) to finish. Runs
 still going after that are cancelled; at the next start they are marked failed
 ("interrupted"), and `POST /api/v1/runs/{id}/resume` runs them again, reusing
 the tasks that had succeeded. Compose waits up to 40 seconds
@@ -133,7 +135,8 @@ docker compose -f docker-compose.prod.yml cp \
   backend:/data/backups/koreai-$(date +%F).db ./koreai-$(date +%F).db
 ```
 
-The command refuses to overwrite an existing file. Copy backups off the server
+The command refuses to overwrite an existing file, and a failed backup leaves
+no file behind (the copy is checked under a temporary name first). Copy backups off the server
 and delete old ones from `/data/backups`; they contain API key hashes, audit
 data and conversations, so store them as you store the database.
 

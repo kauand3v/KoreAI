@@ -6,7 +6,8 @@ here is committed except this README. In production, prefer a directory outside
 the repository checkout, such as `/etc/koreai/secrets`.
 
 The backend sees the whole directory read-only at `/run/secrets`; Redis and
-Qdrant get only their own file.
+Qdrant get only their own file. An empty file is refused: the backend, Redis
+and Qdrant do not start with it.
 
 | File | Needed | Used by |
 | --- | --- | --- |

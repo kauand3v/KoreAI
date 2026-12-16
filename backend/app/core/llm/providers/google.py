@@ -30,6 +30,24 @@ DEFAULT_GOOGLE_URL = "https://generativelanguage.googleapis.com/v1beta"
 #: Documented by Google for function calls the API did not generate itself.
 FOREIGN_CALL_SIGNATURE = "skip_thought_signature_validator"
 
+#: Finish reasons that mean the content of this request was refused (Gemini
+#: API FinishReason). An empty answer for one of them is the request's problem,
+#: so it is not retried with another model nor counted by the circuit breaker.
+REFUSAL_REASONS = frozenset(
+    {
+        "SAFETY",
+        "RECITATION",
+        "LANGUAGE",
+        "BLOCKLIST",
+        "PROHIBITED_CONTENT",
+        "SPII",
+        "IMAGE_SAFETY",
+        "IMAGE_PROHIBITED_CONTENT",
+        "IMAGE_RECITATION",
+        "ESCALATION",
+    }
+)
+
 
 class GoogleProvider(HTTPProvider):
     name = "google"
@@ -83,8 +101,11 @@ class GoogleProvider(HTTPProvider):
         if not isinstance(candidates, list) or not candidates:
             feedback = data.get("promptFeedback") or {}
             reason = feedback.get("blockReason") if isinstance(feedback, dict) else None
-            detail = f" (prompt blocked: {reason})" if reason else ""
-            raise ProviderResponseError(self.name, f"response has no candidates{detail}")
+            if reason:
+                # A refusal of this prompt, not a sign that the model is down:
+                # not retried elsewhere and not counted by its circuit breaker.
+                raise InvalidRequestError(self.name, f"prompt blocked: {reason}")
+            raise ProviderResponseError(self.name, "response has no candidates")
         candidate = candidates[0]
         if not isinstance(candidate, dict):
             raise ProviderResponseError(self.name, "candidate is not an object")
@@ -116,10 +137,10 @@ class GoogleProvider(HTTPProvider):
                     raise ProviderResponseError(self.name, "malformed functionCall part") from exc
             elif isinstance(part.get("text"), str):
                 texts.append(part["text"])
-        if not texts and not calls and candidate.get("finishReason") not in (None, "STOP"):
-            raise ProviderResponseError(
-                self.name, f"no answer (finish reason {candidate.get('finishReason')})"
-            )
+        finish = candidate.get("finishReason")
+        if not texts and not calls and finish not in (None, "STOP"):
+            error = InvalidRequestError if finish in REFUSAL_REASONS else ProviderResponseError
+            raise error(self.name, f"no answer (finish reason {finish})")
 
         usage = data.get("usageMetadata") or {}
         return ChatResponse(

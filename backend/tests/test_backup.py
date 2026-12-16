@@ -69,3 +69,44 @@ def test_command_line_uses_sqlite_path(tmp_path, monkeypatch):
     db.close()
     monkeypatch.setenv("SQLITE_PATH", str(tmp_path / "server.db"))
     assert run([str(tmp_path / "copy.db")], out=io.StringIO()) == 0
+
+
+def test_a_path_with_uri_characters_is_backed_up_as_named(tmp_path):
+    # "#" and "?" are URI syntax: unencoded, "koreai#acme.db" would open "koreai".
+    db, issued = make_db(tmp_path / "koreai#acme?.db")
+    db.close()
+    (tmp_path / "koreai").write_bytes(b"")  # what an unencoded URI would read
+    destination = tmp_path / "copy.db"
+    backup(tmp_path / "koreai#acme?.db", destination)
+    copy = SQLiteDatabase(destination)
+    try:
+        assert [k.id for k in APIKeyStore(copy).list()] == [issued.key.id]
+    finally:
+        copy.close()
+
+
+def test_a_failed_backup_leaves_no_file(tmp_path):
+    not_a_database = tmp_path / "koreai.db"
+    not_a_database.write_bytes(b"this is not sqlite " * 100)
+    backups = tmp_path / "backups"
+    with pytest.raises(sqlite3.DatabaseError):
+        backup(not_a_database, backups / "copy.db")
+    assert list(backups.iterdir()) == []  # neither the copy nor a partial file
+
+
+def test_a_backup_never_replaces_a_file_created_while_it_ran(tmp_path, monkeypatch):
+    db, _ = make_db(tmp_path / "koreai.db")
+    db.close()
+    destination = tmp_path / "copy.db"
+    real_connect = sqlite3.connect
+
+    def connect(target, *args, **kwargs):
+        if not kwargs.get("uri"):  # the partial copy: another backup wins the name meanwhile
+            destination.write_bytes(b"the other backup")
+        return real_connect(target, *args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", connect)
+    with pytest.raises(BackupError, match="already exists"):
+        backup(tmp_path / "koreai.db", destination)
+    assert destination.read_bytes() == b"the other backup"
+    assert not [p for p in tmp_path.iterdir() if p.name.startswith(".copy.db.")]  # no partial

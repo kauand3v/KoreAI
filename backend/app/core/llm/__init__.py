@@ -15,7 +15,7 @@ from __future__ import annotations
 from app.core.cache import Cache
 
 from .base import LLMProvider
-from .circuit import CircuitBreakers, CircuitState
+from .circuit import CircuitBreakers, CircuitState, Ticket
 from .config import LLMSettings
 from .embeddings import (
     Embedder,
@@ -140,6 +140,7 @@ __all__ = [
     "ProviderUnavailableError",
     "RateLimitError",
     "RoutedClient",
+    "Ticket",
     "ToolCall",
     "ToolDefinition",
     "Usage",

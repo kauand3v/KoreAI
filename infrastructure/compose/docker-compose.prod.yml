@@ -89,7 +89,8 @@ services:
         condition: service_healthy
 
   # Cache only (LLM answers and embeddings): nothing is written to disk, and
-  # the oldest entries are evicted when it is full.
+  # the oldest entries are evicted when it is full. An empty or unreadable
+  # password file stops it: `--requirepass ""` would turn authentication off.
   redis:
     <<: *service
     image: redis:${REDIS_VERSION:-8.12-alpine}
@@ -97,8 +98,11 @@ services:
       - sh
       - -c
       - >-
+        set -e;
+        password="$$(cat /run/secrets/redis_password)";
+        [ -n "$$password" ] || { echo "redis_password is empty" >&2; exit 1; };
         exec docker-entrypoint.sh redis-server
-        --requirepass "$$(cat /run/secrets/redis_password)"
+        --requirepass "$$password"
         --save "" --appendonly no
         --maxmemory ${REDIS_MAXMEMORY:-512mb} --maxmemory-policy allkeys-lru
     secrets:
@@ -115,10 +119,16 @@ services:
     <<: *service
     image: qdrant/qdrant:${QDRANT_VERSION:-v1.20.4}
     profiles: ["knowledge"]
+    # Same rule as Redis: an empty API key would leave Qdrant open.
     command:
       - sh
       - -c
-      - export QDRANT__SERVICE__API_KEY="$$(cat /run/secrets/qdrant_api_key)" && exec ./entrypoint.sh
+      - >-
+        set -e;
+        key="$$(cat /run/secrets/qdrant_api_key)";
+        [ -n "$$key" ] || { echo "qdrant_api_key is empty" >&2; exit 1; };
+        export QDRANT__SERVICE__API_KEY="$$key";
+        exec ./entrypoint.sh
     secrets:
       - qdrant_api_key
     volumes:
