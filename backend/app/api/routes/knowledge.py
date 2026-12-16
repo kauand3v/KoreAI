@@ -23,7 +23,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from pydantic import BaseModel, Field
 
-from app.api.deps import CurrentPrincipal, TenantId, authenticate, get_audit, get_knowledge
+from app.api.deps import CurrentPrincipal, TenantId, authenticate, get_audit, get_knowledge, require
 from app.knowledge import (
     DocumentBusyError,
     DocumentRecord,
@@ -35,7 +35,7 @@ from app.knowledge import (
     VectorStoreError,
 )
 from app.knowledge.service import PDF_CONTENT_TYPE
-from app.security import AuditLog
+from app.security import AuditLog, Permission
 
 router = APIRouter(
     prefix="/api/v1/knowledge", tags=["knowledge"], dependencies=[Depends(authenticate)]
@@ -77,6 +77,7 @@ async def _read_body(request: Request, limit: int) -> bytes:
             "content": {PDF_CONTENT_TYPE: {"schema": {"type": "string", "format": "binary"}}},
         }
     },
+    dependencies=[Depends(require(Permission.DOCUMENTS_WRITE))],
 )
 async def upload_document(
     request: Request,
@@ -110,7 +111,11 @@ async def upload_document(
     return record
 
 
-@router.get("/documents", response_model=list[DocumentRecord])
+@router.get(
+    "/documents",
+    response_model=list[DocumentRecord],
+    dependencies=[Depends(require(Permission.DOCUMENTS_READ))],
+)
 async def list_documents(
     tenant_id: TenantId,
     limit: int = Query(default=50, ge=1, le=200),
@@ -119,7 +124,11 @@ async def list_documents(
     return knowledge.list_documents(tenant_id, limit=limit)
 
 
-@router.get("/documents/{document_id}", response_model=DocumentRecord)
+@router.get(
+    "/documents/{document_id}",
+    response_model=DocumentRecord,
+    dependencies=[Depends(require(Permission.DOCUMENTS_READ))],
+)
 async def get_document(
     document_id: str,
     tenant_id: TenantId,
@@ -131,7 +140,11 @@ async def get_document(
     return record
 
 
-@router.delete("/documents/{document_id}", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete(
+    "/documents/{document_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(require(Permission.DOCUMENTS_WRITE))],
+)
 async def delete_document(
     document_id: str,
     principal: CurrentPrincipal,
@@ -159,7 +172,11 @@ async def delete_document(
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
-@router.post("/search", response_model=SearchResponse)
+@router.post(
+    "/search",
+    response_model=SearchResponse,
+    dependencies=[Depends(require(Permission.DOCUMENTS_READ))],
+)
 async def search(
     body: SearchRequest,
     tenant_id: TenantId,

@@ -3,11 +3,15 @@
 Run from ``backend/`` (or inside the backend container), with the same
 ``SQLITE_PATH`` as the server::
 
-    python -m app.security keys create --tenant acme --name alice [--expires-in-days 90]
+    python -m app.security keys create --tenant acme --name alice [--role member]
+        [--expires-in-days 90]
     python -m app.security keys list [--tenant acme]
     python -m app.security keys revoke <key id>
 
-``create`` prints the new key once; only its hash is stored. Every change is
+``create`` prints the new key once; only its hash is stored. ``--role`` is
+one of ``viewer``, ``member`` (the default), ``approver`` or ``admin`` (see
+:mod:`app.security.rbac`); to change a key's role, create a new key and
+revoke the old one. Every change is
 recorded in the audit log with the actor ``cli``. Keys are managed here, not
 over HTTP, so that a leaked API key can never mint or revoke keys.
 """
@@ -24,6 +28,7 @@ from app.core.db import SQLiteDatabase
 
 from .api_keys import APIKey, APIKeyStore
 from .audit import AuditLog, SQLiteAuditStore
+from .rbac import DEFAULT_ROLE, Role
 
 ACTOR = "cli"
 
@@ -40,6 +45,12 @@ def _parser() -> argparse.ArgumentParser:
     create = keys.add_parser("create", help="create a key and print it once")
     create.add_argument("--tenant", required=True, help="tenant the key acts for")
     create.add_argument("--name", required=True, help="who or what uses the key")
+    create.add_argument(
+        "--role",
+        choices=[role.value for role in Role],
+        default=DEFAULT_ROLE.value,
+        help=f"what the key may do in its tenant (default: {DEFAULT_ROLE.value})",
+    )
     create.add_argument("--expires-in-days", type=int, help="days until the key stops working")
     listing = keys.add_parser("list", help="list keys (never their secret)")
     listing.add_argument("--tenant", help="only the keys of this tenant")
@@ -53,7 +64,8 @@ def _row(key: APIKey, now: datetime) -> str:
         return value.strftime("%Y-%m-%d %H:%M") if value else "-"
 
     return (
-        f"{key.id}  {key.tenant_id:<20} {key.state(now):<8} {day(key.created_at):<17} "
+        f"{key.id}  {key.tenant_id:<20} {key.role.value:<9}{key.state(now):<8} "
+        f"{day(key.created_at):<17} "
         f"{day(key.expires_at):<17} {day(key.last_used_at):<17} {key.name}"
     )
 
@@ -77,7 +89,9 @@ def run(argv: Sequence[str] | None = None, *, out: TextIO = sys.stdout) -> int:
                     return 2
                 expires = now + timedelta(days=args.expires_in_days)
             try:
-                issued = store.create(args.tenant, args.name, expires_at=expires, created_by=ACTOR)
+                issued = store.create(
+                    args.tenant, args.name, role=args.role, expires_at=expires, created_by=ACTOR
+                )
             except ValueError as exc:
                 print(f"error: {exc}", file=sys.stderr)
                 return 2
@@ -87,15 +101,24 @@ def run(argv: Sequence[str] | None = None, *, out: TextIO = sys.stdout) -> int:
                 tenant_id=issued.key.tenant_id,
                 target_type="api_key",
                 target_id=issued.key.id,
-                details={"name": issued.key.name, "expires_at": str(expires) if expires else None},
+                details={
+                    "name": issued.key.name,
+                    "role": issued.key.role.value,
+                    "expires_at": str(expires) if expires else None,
+                },
             )
-            print(f"Created key {issued.key.id} for tenant {issued.key.tenant_id}.", file=out)
+            print(
+                f"Created {issued.key.role.value} key {issued.key.id} "
+                f"for tenant {issued.key.tenant_id}.",
+                file=out,
+            )
             print("Store it now: it is not shown again.", file=out)
             print(issued.token, file=out)
             return 0
         if args.command == "list":
             print(
-                f"{'id':<12}  {'tenant':<20} {'state':<8} {'created':<17} {'expires':<17} "
+                f"{'id':<12}  {'tenant':<20} {'role':<9}{'state':<8} {'created':<17} "
+                f"{'expires':<17} "
                 f"{'last used':<17} name",
                 file=out,
             )

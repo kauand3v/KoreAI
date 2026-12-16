@@ -21,6 +21,7 @@ def test_shared_key_mode_takes_the_tenant_from_the_header():
         "name": "api",
         "tenant_id": "acme",
         "method": "shared_key",
+        "role": "admin",  # the shared key was never limited
     }
     assert auth.authenticate(SHARED).tenant_id is None
 

@@ -92,6 +92,7 @@ class KnowledgeAgent(LLMAgent):
         temperature: float | None = None,
         max_tokens: int | None = None,
         toolbox: AgentToolbox | None = None,
+        planner_description: str | None = None,
     ):
         super().__init__(
             name,
@@ -102,6 +103,7 @@ class KnowledgeAgent(LLMAgent):
             temperature=temperature,
             max_tokens=max_tokens,
             toolbox=toolbox,
+            planner_description=planner_description,
         )
         self._retriever = retriever
         self._top_k = top_k

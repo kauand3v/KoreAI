@@ -17,11 +17,15 @@ Recorded actions:
 ``auth.failed``            a request was refused: missing, invalid, unknown,
                            revoked or expired key, or a tenant the key cannot
                            act for (``outcome: denied``)
+``access.denied``          a key's role does not allow the operation
+                           (``outcome: denied``, see :mod:`.rbac`)
 ``api_key.created``        an operator created a key (command line)
 ``api_key.revoked``        an operator revoked a key (command line)
 ``run.created``            a run was started (``failure`` when the Guardian
                            blocked its objective)
 ``run.limit_exceeded``     a run was stopped by an execution limit
+``run.cancelled``          someone cancelled a run in progress
+``run.resumed``            someone resumed a failed run as a new run
 ``tool.called``            an agent's tool call was run, refused or held for
                            approval
 ``approval.approved``      someone approved a held tool call

@@ -4,7 +4,9 @@ Mounted when ``TOOLS_ENABLED=true`` (which needs the runs API and uses its
 authentication).
 
 - ``GET /api/v1/tools``: the configured tools, their schemas, whether calls
-  need approval and which agents may call them.
+  need approval and which agents may call them. A tenant sees only the tools
+  and agents its runs may use (owned tools, tenant permissions); the shared
+  key without ``X-Tenant-ID`` sees the whole configuration.
 - ``/api/v1/approvals``: approval requests made by agents' tool calls. List
   and read them, then approve (the tool runs with the stored arguments and
   the answer carries the outcome) or reject. Like runs, approvals belong to
@@ -24,13 +26,24 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
 
-from app.api.deps import CurrentPrincipal, OptionalTenantId, authenticate, get_tooling
+from app.api.deps import (
+    CurrentPrincipal,
+    OptionalTenantId,
+    authenticate,
+    get_orchestrator,
+    get_tooling,
+    require,
+)
+from app.orchestration import Orchestrator
+from app.security import Permission
 from app.tools import (
     Approval,
     ApprovalConflictError,
     ApprovalNotFoundError,
     ApprovalStatus,
+    Tool,
     ToolAccess,
+    ToolExecutor,
     Tooling,
 )
 
@@ -51,24 +64,49 @@ class RejectRequest(BaseModel):
     reason: str | None = Field(default=None, max_length=1000)
 
 
-@router.get("/tools", response_model=list[ToolInfo])
-async def list_tools(tooling: Tooling = Depends(get_tooling)) -> list[ToolInfo]:  # noqa: B008
+@router.get(
+    "/tools", response_model=list[ToolInfo], dependencies=[Depends(require(Permission.TOOLS_READ))]
+)
+async def list_tools(
+    tenant_id: OptionalTenantId,
+    tooling: Tooling = Depends(get_tooling),  # noqa: B008
+    orchestrator: Orchestrator = Depends(get_orchestrator),  # noqa: B008
+) -> list[ToolInfo]:
     executor = tooling.executor
+    if tenant_id is None:
+        # The shared key without X-Tenant-ID: the whole configuration.
+        return [
+            _info(executor, tool, executor.permissions.agents_for(tool.name))
+            for tool in executor.registry
+        ]
+    # A tenant sees the tools its runs may use, and which of its agents may call them.
+    agents = set(orchestrator.agents_for(tenant_id))
     return [
-        ToolInfo(
-            name=tool.name,
-            connector=tool.connector,
-            description=tool.description,
-            access=tool.access,
-            requires_approval=executor.policy.requires_approval(tool),
-            agents=executor.permissions.agents_for(tool.name),
-            input_schema=tool.input_schema,
+        _info(
+            executor, tool, [a for a in executor.permissions.agents_for(tool.name) if a in agents]
         )
         for tool in executor.registry
+        if executor.serves(tool, tenant_id)
     ]
 
 
-@router.get("/approvals", response_model=list[Approval])
+def _info(executor: ToolExecutor, tool: Tool, agents: list[str]) -> ToolInfo:
+    return ToolInfo(
+        name=tool.name,
+        connector=tool.connector,
+        description=tool.description,
+        access=tool.access,
+        requires_approval=executor.policy.requires_approval(tool),
+        agents=agents,
+        input_schema=tool.input_schema,
+    )
+
+
+@router.get(
+    "/approvals",
+    response_model=list[Approval],
+    dependencies=[Depends(require(Permission.TOOLS_READ))],
+)
 async def list_approvals(
     tenant_id: OptionalTenantId,
     status_: ApprovalStatus | None = Query(default=None, alias="status"),  # noqa: B008
@@ -79,7 +117,11 @@ async def list_approvals(
     return tooling.approvals.list(tenant_id=tenant_id, status=status_, run_id=run_id, limit=limit)
 
 
-@router.get("/approvals/{approval_id}", response_model=Approval)
+@router.get(
+    "/approvals/{approval_id}",
+    response_model=Approval,
+    dependencies=[Depends(require(Permission.TOOLS_READ))],
+)
 async def get_approval(
     approval_id: str,
     tenant_id: OptionalTenantId,
@@ -91,7 +133,11 @@ async def get_approval(
         raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
 
 
-@router.post("/approvals/{approval_id}/approve", response_model=Approval)
+@router.post(
+    "/approvals/{approval_id}/approve",
+    response_model=Approval,
+    dependencies=[Depends(require(Permission.APPROVALS_DECIDE))],
+)
 async def approve(
     approval_id: str,
     principal: CurrentPrincipal,
@@ -108,7 +154,11 @@ async def approve(
         raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
 
 
-@router.post("/approvals/{approval_id}/reject", response_model=Approval)
+@router.post(
+    "/approvals/{approval_id}/reject",
+    response_model=Approval,
+    dependencies=[Depends(require(Permission.APPROVALS_DECIDE))],
+)
 async def reject(
     approval_id: str,
     principal: CurrentPrincipal,

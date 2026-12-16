@@ -124,7 +124,7 @@ jobs:
         run: npm run build
 
   compose:
-    name: Docker (compose config + image builds)
+    name: Docker (compose config + image builds + smoke test)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -135,6 +135,12 @@ jobs:
       - name: Build backend image
         if: hashFiles('backend/pyproject.toml') != ''
         run: docker compose -f infrastructure/compose/docker-compose.yml build backend
+
+      # Starts the backend with its dependencies, creates API keys with the
+      # operator CLI and checks health, authentication and roles over HTTP.
+      - name: Smoke test the backend stack
+        if: hashFiles('backend/pyproject.toml') != ''
+        run: infrastructure/compose/smoke-test.sh
 
       - name: Build frontend image
         if: hashFiles('frontend/package-lock.json') != ''

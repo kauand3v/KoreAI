@@ -85,16 +85,26 @@ def sort_citations(citations: Iterable[Citation]) -> list[Citation]:
 
 
 class CitationRegistry:
-    """Run-wide labels for retrieved passages, one per chunk."""
+    """Run-wide labels for retrieved passages, one per chunk.
 
-    def __init__(self) -> None:
+    ``known`` are citations that already have run-wide labels (results a
+    resumed run takes over): their passages keep those labels and new
+    passages get labels after them.
+    """
+
+    def __init__(self, known: Iterable[Citation] = ()) -> None:
         self._labels: dict[str, str] = {}
+        self._last = 0
+        for citation in known:
+            self._labels.setdefault(citation.chunk_id, citation.label)
+            self._last = max(self._last, label_number(citation.label))
 
     def register(self, citation: Citation) -> str:
         """The run-wide label of ``citation``'s chunk, assigned on first sight."""
         label = self._labels.get(citation.chunk_id)
         if label is None:
-            label = f"S{len(self._labels) + 1}"
+            self._last += 1
+            label = f"S{self._last}"
             self._labels[citation.chunk_id] = label
         return label
 

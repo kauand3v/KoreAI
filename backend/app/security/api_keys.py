@@ -10,6 +10,10 @@ Keys are created, listed and revoked by an operator with the command line
 (``python -m app.security keys ...``, see :mod:`app.security.cli`), never
 over HTTP. A key can expire (``expires_at``); a revoked or expired key is
 refused. ``last_used_at`` is updated at most once a minute per key.
+
+Each key has a role (:mod:`.rbac`) that limits what it may do in its tenant.
+Keys stored before roles existed get the ``admin`` role when the table is
+upgraded, which keeps the access they had.
 """
 
 from __future__ import annotations
@@ -28,6 +32,8 @@ from pydantic import BaseModel
 from app.core.db import SQLiteDatabase
 from app.core.tenancy import validate_tenant_id
 
+from .rbac import DEFAULT_ROLE, Role
+
 KEY_PATTERN = re.compile(r"^kai_([0-9a-f]{12})_([A-Za-z0-9_-]{32,128})$")
 KEY_NAME_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9 _.@-]{0,63}$"
 _KEY_NAME = re.compile(KEY_NAME_PATTERN)
@@ -44,7 +50,8 @@ CREATE TABLE IF NOT EXISTS api_keys (
     created_by TEXT,
     expires_at TEXT,
     revoked_at TEXT,
-    last_used_at TEXT
+    last_used_at TEXT,
+    role TEXT NOT NULL DEFAULT 'admin'
 );
 CREATE INDEX IF NOT EXISTS ix_api_keys_tenant ON api_keys (tenant_id, created_at);
 """
@@ -60,6 +67,7 @@ class APIKey(BaseModel):
     id: str
     tenant_id: str
     name: str
+    role: Role = DEFAULT_ROLE
     created_at: datetime
     created_by: str | None = None
     expires_at: datetime | None = None
@@ -118,16 +126,27 @@ class APIKeyStore:
         self._db = db
         self._clock = clock
         db.executescript(SCHEMA)
+        columns = {row["name"] for row in db.query("PRAGMA table_info(api_keys)")}
+        if "role" not in columns:
+            # Keys made before roles existed keep the access they had.
+            db.execute("ALTER TABLE api_keys ADD COLUMN role TEXT NOT NULL DEFAULT 'admin'")
 
     def create(
         self,
         tenant_id: str,
         name: str,
         *,
+        role: Role | str = DEFAULT_ROLE,
         expires_at: datetime | None = None,
         created_by: str | None = None,
     ) -> IssuedKey:
         validate_tenant_id(tenant_id)
+        try:
+            role = Role(role)
+        except ValueError:
+            raise ValueError(
+                f"unknown role {role!r} (roles: {', '.join(r.value for r in Role)})"
+            ) from None
         if not _KEY_NAME.fullmatch(name):
             raise ValueError(
                 "key name must be 1-64 characters: letters, digits, spaces and '_.@-', "
@@ -141,13 +160,14 @@ class APIKeyStore:
             id=key_id,
             tenant_id=tenant_id,
             name=name,
+            role=role,
             created_at=now,
             created_by=created_by,
             expires_at=expires_at,
         )
         self._db.execute(
             "INSERT INTO api_keys (id, tenant_id, name, key_hash, created_at, created_by, "
-            "expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "expires_at, role) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 key.id,
                 key.tenant_id,
@@ -156,6 +176,7 @@ class APIKeyStore:
                 key.created_at.isoformat(),
                 key.created_by,
                 key.expires_at.isoformat() if key.expires_at else None,
+                key.role.value,
             ),
         )
         return IssuedKey(key=key, token=token)
@@ -212,6 +233,7 @@ def _load(row: sqlite3.Row) -> APIKey:
         id=row["id"],
         tenant_id=row["tenant_id"],
         name=row["name"],
+        role=Role(row["role"]),
         created_at=datetime.fromisoformat(row["created_at"]),
         created_by=row["created_by"],
         expires_at=when(row["expires_at"]),

@@ -45,8 +45,9 @@ services:
       BROWSER_ALLOWED_DOMAINS: ${BROWSER_ALLOWED_DOMAINS:-}
       # HTTP access to runs (/api/v1/runs). Off unless enabled. With
       # AUTH_MODE=shared_key it needs RUNS_API_KEY (at least 32 characters);
-      # with AUTH_MODE=api_keys, per-tenant keys created with
-      #   docker compose ... exec backend python -m app.security keys create --tenant <t> --name <n>
+      # with AUTH_MODE=api_keys, per-tenant keys with a role, created with
+      #   docker compose ... exec backend python -m app.security keys create \
+      #     --tenant <t> --name <n> --role <viewer|member|approver|admin>
       RUNS_API_ENABLED: ${RUNS_API_ENABLED:-false}
       AUTH_MODE: ${AUTH_MODE:-shared_key}
       RUNS_API_KEY: ${RUNS_API_KEY:-}
@@ -57,6 +58,13 @@ services:
       RUN_TIMEOUT_SECONDS: ${RUN_TIMEOUT_SECONDS:-}
       RUN_MAX_TOKENS: ${RUN_MAX_TOKENS:-}
       TRACE_MAX_SPANS: ${TRACE_MAX_SPANS:-}
+      # Failure recovery, tenant permissions and cost tracking (Phase 5). Empty
+      # values: 1 retry after 2 s, every tenant may use everything, no prices.
+      AGENT_TASK_RETRIES: ${AGENT_TASK_RETRIES:-}
+      AGENT_TASK_RETRY_BACKOFF_SECONDS: ${AGENT_TASK_RETRY_BACKOFF_SECONDS:-}
+      TENANT_PERMISSIONS_PATH: ${TENANT_PERMISSIONS_PATH:-}
+      LLM_PRICES: ${LLM_PRICES:-}
+      LLM_PRICE_CURRENCY: ${LLM_PRICE_CURRENCY:-}
       METRICS_ENABLED: ${METRICS_ENABLED:-false}
       METRICS_TOKEN: ${METRICS_TOKEN:-}
       # The code sandbox runs `docker run --runtime runsc`; this container has no

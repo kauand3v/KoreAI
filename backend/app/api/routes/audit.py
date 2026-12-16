@@ -15,13 +15,15 @@ from datetime import datetime
 
 from fastapi import APIRouter, Depends, Query
 
-from app.api.deps import TenantId, authenticate, get_audit
-from app.security import AuditEvent, AuditLog
+from app.api.deps import TenantId, authenticate, get_audit, require
+from app.security import AuditEvent, AuditLog, Permission
 
 router = APIRouter(prefix="/api/v1/audit", tags=["audit"], dependencies=[Depends(authenticate)])
 
 
-@router.get("", response_model=list[AuditEvent])
+@router.get(
+    "", response_model=list[AuditEvent], dependencies=[Depends(require(Permission.AUDIT_READ))]
+)
 async def list_audit_events(
     tenant_id: TenantId,
     action: str | None = Query(default=None, max_length=64, pattern=r"^[a-z_.]+$"),

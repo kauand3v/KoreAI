@@ -12,8 +12,10 @@ from pydantic import ValidationError
 from app.agents import AgentRegistry
 from app.core.config import Settings
 from app.core.db import SQLiteDatabase
+from app.core.llm.pricing import ModelPrice, PriceTable
 from app.main import Services, create_app
 from app.observability.metrics import Metrics
+from app.observability.usage import SQLiteUsageStore, UsageMeter
 from app.orchestration import OrchestrationSettings, Orchestrator, Planner
 from app.security import APIKeyStore, AuditLog, SQLiteAuditStore
 from app.tools import ApprovalService, SQLiteApprovalStore, ToolAccess, Tooling
@@ -37,6 +39,9 @@ class World:
         self.keys = APIKeyStore(self.db)
         self.audit = AuditLog(SQLiteAuditStore(self.db))
         self.metrics = Metrics()
+        self.usage = UsageMeter(
+            PriceTable({"openai/*": ModelPrice(input=1, output=2)}), SQLiteUsageStore(self.db)
+        )
         self.approvals = ApprovalService(SQLiteApprovalStore(self.db), audit=self.audit)
         self.send = EchoTool("crm.send", access=ToolAccess.WRITE)
         self.executor = make_executor([self.send], {"analyst": ["crm.*"]}, approvals=self.approvals)
@@ -48,8 +53,9 @@ class World:
             audit=self.audit,
             metrics=self.metrics,
         )
-        self.alice = self.keys.create("acme", "alice")
-        self.bob = self.keys.create("globex", "bob")
+        # Admin keys: these tests are about tenants; roles are in test_rbac_api.py.
+        self.alice = self.keys.create("acme", "alice", role="admin")
+        self.bob = self.keys.create("globex", "bob", role="admin")
 
     def factory(self, _settings):
         async def close():
@@ -61,6 +67,7 @@ class World:
             tooling=Tooling(executor=self.executor, approvals=self.approvals),
             api_keys=self.keys,
             audit=self.audit,
+            usage=self.usage,
         )
 
     def client(self, **overrides) -> TestClient:

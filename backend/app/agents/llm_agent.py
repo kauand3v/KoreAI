@@ -47,7 +47,9 @@ class LLMAgent(Agent):
     ``model`` pins the agent to a model (``<provider>/<model>``); when it is
     ``None`` the client's default model and fallback chain are used.
     ``toolbox`` holds the tools granted to the agent; the system prompt must
-    then include :data:`TOOLS_NOTICE`.
+    then include :data:`TOOLS_NOTICE`. With ``planner_description``, the
+    planner sees that description followed by the tools the run's tenant may
+    use (:meth:`describe_for`); otherwise it sees ``description``.
     """
 
     def __init__(
@@ -61,15 +63,24 @@ class LLMAgent(Agent):
         temperature: float | None = None,
         max_tokens: int | None = None,
         toolbox: AgentToolbox | None = None,
+        planner_description: str | None = None,
     ):
         self.name = name
         self.description = description
+        self._planner_description = planner_description
         self.system_prompt = system_prompt
         self.toolbox = toolbox
         self._client = client
         self._model = model
         self._temperature = temperature
         self._max_tokens = max_tokens
+
+    def describe_for(self, tenant_id: str | None) -> str:
+        """The description the planner gets for a run of ``tenant_id``."""
+        if self.toolbox is None or self._planner_description is None:
+            return self.description
+        tools = self.toolbox.tools_for(tenant_id)
+        return f"{self._planner_description} {self.toolbox.summary(tools)}"
 
     def build_request(self, task: AgentTask) -> ChatRequest:
         return ChatRequest(

@@ -8,7 +8,14 @@ import pytest
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
-from app.agents import AgentRegistry, AgentTask, GuardianAgent, GuardianPolicy, ReviewerAgent
+from app.agents import (
+    AgentError,
+    AgentRegistry,
+    AgentTask,
+    GuardianAgent,
+    GuardianPolicy,
+    ReviewerAgent,
+)
 from app.core.config import Settings
 from app.main import Services, create_app
 from app.orchestration import OrchestrationSettings, Orchestrator, Planner
@@ -156,3 +163,120 @@ def test_shutdown_cancels_runs_in_flight():
     run = orch.store.get(run_id)
     assert run.status == "failed" and run.error == "cancelled"
     assert orch.active_runs == 0
+
+
+# --- execution controls: cancel and resume ------------------------------------------
+
+
+def start(client, objective="o", headers=HEADERS):
+    response = client.post(
+        "/api/v1/runs", json={"objective": objective, "agent": "analyst"}, headers=headers
+    )
+    assert response.status_code == 202, response.text
+    return response.json()["id"]
+
+
+def test_cancel_a_run_in_progress():
+    with make_client([FakeAgent("analyst", hang)]) as client:
+        run_id = start(client)
+        wait_for(client, run_id, statuses=("running",))
+
+        response = client.post(f"/api/v1/runs/{run_id}/cancel", headers=HEADERS)
+        again = client.post(f"/api/v1/runs/{run_id}/cancel", headers=HEADERS)
+        stored = client.get(f"/api/v1/runs/{run_id}", headers=HEADERS).json()
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "cancelled" and body["error"] == "cancelled by shared-key"
+    assert body["tasks"][0]["status"] == "failed" and "trace" not in body
+    assert again.status_code == 409 and again.json()["detail"] == "run already cancelled"
+    assert stored["status"] == "cancelled"
+
+
+def test_cancel_only_reaches_runs_of_the_same_tenant():
+    with make_client([FakeAgent("analyst", hang)]) as client:
+        run_id = start(client, headers=HEADERS | {"X-Tenant-ID": "acme"})
+        other = client.post(
+            f"/api/v1/runs/{run_id}/cancel", headers=HEADERS | {"X-Tenant-ID": "globex"}
+        )
+        missing = client.post("/api/v1/runs/nope/cancel", headers=HEADERS)
+        status = client.get(
+            f"/api/v1/runs/{run_id}", headers=HEADERS | {"X-Tenant-ID": "acme"}
+        ).json()["status"]
+    assert other.status_code == 404 and missing.status_code == 404
+    assert status in ("planning", "running")
+
+
+def flaky_once():
+    calls = {"n": 0}
+
+    async def behaviour(task: AgentTask) -> str:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise AgentError("analyst", "cannot do it")
+        return "second time lucky"
+
+    return behaviour
+
+
+def test_resume_a_failed_run():
+    with make_client([FakeAgent("analyst", flaky_once())]) as client:
+        run_id = start(client)
+        assert wait_for(client, run_id)["status"] == "failed"
+
+        response = client.post(f"/api/v1/runs/{run_id}/resume", headers=HEADERS)
+        assert response.status_code == 202, response.text
+        resumed = response.json()
+        done = wait_for(client, resumed["id"])
+        listed = client.get("/api/v1/runs", headers=HEADERS).json()
+        original = client.get(f"/api/v1/runs/{run_id}", headers=HEADERS).json()
+
+    assert resumed["resumed_from"] == run_id and resumed["id"] != run_id
+    assert resumed["created_by"] == "shared-key" and "trace" not in resumed
+    assert done["status"] == "completed" and done["output"] == "second time lucky"
+    assert listed[0]["id"] == resumed["id"] and listed[0]["resumed_from"] == run_id
+    assert original["status"] == "failed"
+
+
+def test_resume_a_cancelled_run():
+    agent = FakeAgent("analyst", hang)
+    with make_client([agent]) as client:
+        run_id = start(client)
+        wait_for(client, run_id, statuses=("running",))
+        client.post(f"/api/v1/runs/{run_id}/cancel", headers=HEADERS)
+        agent.behaviour = None  # answers at once from now on
+
+        response = client.post(f"/api/v1/runs/{run_id}/resume", headers=HEADERS)
+        done = wait_for(client, response.json()["id"])
+    assert response.status_code == 202 and done["status"] == "completed"
+
+
+def test_runs_that_cannot_be_resumed_are_refused():
+    with make_client([FakeAgent("analyst")]) as client:
+        completed = start(client)
+        wait_for(client, completed)
+        blocked = start(client, objective="something forbidden")  # failed before planning
+
+        refused_completed = client.post(f"/api/v1/runs/{completed}/resume", headers=HEADERS)
+        refused_blocked = client.post(f"/api/v1/runs/{blocked}/resume", headers=HEADERS)
+        missing = client.post("/api/v1/runs/nope/resume", headers=HEADERS)
+
+    assert refused_completed.status_code == 409
+    assert refused_completed.json()["detail"] == (
+        "only failed or cancelled runs can be resumed (status completed)"
+    )
+    assert refused_blocked.status_code == 409
+    assert "before it had a plan" in refused_blocked.json()["detail"]
+    assert missing.status_code == 404
+
+
+def test_resuming_counts_against_the_run_limits():
+    agent = FakeAgent("analyst", flaky_once())
+    with make_client([agent], api_settings(runs_api_max_active=1)) as client:
+        failed = start(client)
+        wait_for(client, failed)
+        agent.behaviour = hang
+        start(client)  # takes the only slot
+
+        response = client.post(f"/api/v1/runs/{failed}/resume", headers=HEADERS)
+    assert response.status_code == 429

@@ -24,6 +24,7 @@ import unicodedata
 
 from app.core.llm import Embedder, LLMError
 from app.core.tenancy import validate_tenant_id
+from app.observability.usage import use_usage_scope
 
 from .chunking import chunk_pages
 from .config import KnowledgeSettings
@@ -157,7 +158,9 @@ class KnowledgeService:
                     f"the document has {len(chunks)} chunks, the limit is "
                     f"{self.settings.max_chunks}"
                 )
-            embedded = await self.embedder.embed([c.text for c in chunks])
+            # Embedding tokens count for the document's tenant, not for any run.
+            with use_usage_scope(tenant_id=tenant, run_id=None, task_id=None, cost=None):
+                embedded = await self.embedder.embed([c.text for c in chunks])
             await self.store.ensure_collection(embedded.dimension)
             stored = True
             await self.store.upsert(
