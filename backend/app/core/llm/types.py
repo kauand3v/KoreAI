@@ -42,17 +42,35 @@ class ToolCall(BaseModel):
     #: Opaque data the provider requires back with the call in the next request
     #: (Gemini's thought signature). Other providers ignore it.
     signature: str | None = None
+    #: The provider that issued ``id``, when the adapter records it and the id
+    #: came from the provider (``None`` for an id made up here). Gemini gets
+    #: back only the ids it issued itself.
+    issued_by: str | None = None
 
     @classmethod
     def from_wire(
-        cls, call_id: object, name: object, arguments: object, *, signature: str | None = None
+        cls,
+        call_id: object,
+        name: object,
+        arguments: object,
+        *,
+        signature: str | None = None,
+        provider: str | None = None,
     ) -> ToolCall:
-        """Build a call from a provider's fields; ``arguments`` is a dict or JSON text."""
+        """Build a call from a provider's fields; ``arguments`` is a dict or JSON text.
+        ``provider`` is recorded as ``issued_by`` when the provider gave the id."""
         if not isinstance(name, str) or not name:
             raise ValueError("tool call has no function name")
+        issued_by = provider
         if not isinstance(call_id, str) or not call_id:
             call_id = f"call_{uuid.uuid4().hex[:24]}"
-        common: dict[str, Any] = {"id": call_id, "name": name, "signature": signature}
+            issued_by = None
+        common: dict[str, Any] = {
+            "id": call_id,
+            "name": name,
+            "signature": signature,
+            "issued_by": issued_by,
+        }
         if isinstance(arguments, dict):
             return cls(**common, arguments=arguments)
         if arguments is None or arguments == "":

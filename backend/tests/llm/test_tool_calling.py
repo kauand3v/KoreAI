@@ -172,6 +172,13 @@ def test_ollama_sends_tools_and_tool_messages_and_parses_calls():
     assert call.id.startswith("call_")  # Ollama gives no id: one is generated
 
 
+def test_tool_call_from_wire_records_who_issued_the_id():
+    assert ToolCall.from_wire("g-1", "t", {}, provider="google").issued_by == "google"
+    made_up = ToolCall.from_wire(None, "t", {}, provider="google")
+    assert made_up.id.startswith("call_") and made_up.issued_by is None
+    assert ToolCall.from_wire("a", "t", {}).issued_by is None
+
+
 def test_tool_call_from_wire_accepts_json_text_and_objects():
     assert ToolCall.from_wire("a", "t", '{"x": 1}').arguments == {"x": 1}
     assert ToolCall.from_wire("a", "t", {"x": 1}).arguments == {"x": 1}

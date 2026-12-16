@@ -144,6 +144,14 @@ def test_a_slow_redis_times_out():
         run(cache.get_many(["k"]))
 
 
+def test_redis_is_given_no_more_than_the_cache_timeout():
+    # 1.5x the timeout: a miss, as documented ("slower than
+    # CACHE_TIMEOUT_SECONDS counts as a miss"), not a longer wait.
+    cache = RedisCache("redis://unused", timeout=0.2, client=FakeRedis(delay=0.3))
+    with pytest.raises(CacheError, match="timed out"):
+        run(cache.get_many(["k"]))
+
+
 def test_redis_cache_builds_a_real_client_from_the_url():
     cache = RedisCache("redis://localhost:6390/2", timeout=0.2)
     kwargs = cache._client.connection_pool.connection_kwargs
