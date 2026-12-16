@@ -68,6 +68,8 @@ jobs:
   frontend:
     name: Frontend (lint + typecheck + test + build)
     runs-on: ubuntu-latest
+    env:
+      NEXT_TELEMETRY_DISABLED: "1"
     defaults:
       run:
         working-directory: frontend
@@ -111,8 +113,6 @@ jobs:
       - name: Build
         if: steps.present.outputs.found == 'true'
         run: npm run build
-        env:
-          NEXT_TELEMETRY_DISABLED: "1"
 
   compose:
     name: Docker (compose config + image builds)

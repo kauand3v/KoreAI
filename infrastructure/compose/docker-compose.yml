@@ -26,14 +26,17 @@ services:
     environment:
       ENVIRONMENT: ${ENVIRONMENT:-development}
       LOG_LEVEL: ${LOG_LEVEL:-info}
-      DATABASE_URL: ${DATABASE_URL:-postgresql://koreai:koreai@postgres:5432/koreai}
-      QDRANT_URL: ${QDRANT_URL:-http://qdrant:6333}
+      # Model provider abstraction. Empty values fall back to the backend defaults
+      # (DEFAULT_MODEL=ollama/llama3.1, OpenAI base URL https://api.openai.com/v1).
       DEFAULT_MODEL: ${DEFAULT_MODEL:-}
       FALLBACK_MODEL: ${FALLBACK_MODEL:-}
       OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://ollama:11434}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
-      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
-      GOOGLE_API_KEY: ${GOOGLE_API_KEY:-}
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-}
+      # Connection settings for the data services. The Phase 1 backend does not
+      # use them yet; persistence (Postgres) and RAG (Qdrant) arrive in later phases.
+      DATABASE_URL: ${DATABASE_URL:-postgresql://koreai:koreai@postgres:5432/koreai}
+      QDRANT_URL: ${QDRANT_URL:-http://qdrant:6333}
     depends_on:
       postgres:
         condition: service_healthy
