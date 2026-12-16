@@ -1,0 +1,135 @@
+# KoreAI — production stack (Phase 6): released images, secrets in files,
+# Redis cache, no development credentials. Full runbook: docs/deployment.md.
+#
+# From the repository root:
+#   cp infrastructure/compose/production.env.example infrastructure/compose/production.env
+#   # create the secret files (see secrets/README.md); KOREAI_SECRETS_DIR names
+#   # their directory (default: infrastructure/compose/secrets)
+#   export KOREAI_VERSION=0.6.0          # the release to deploy
+#   docker compose -f infrastructure/compose/docker-compose.prod.yml up -d --wait
+#
+# Document knowledge (Qdrant) is opt-in: add `--profile knowledge`.
+#
+# The backend and the Control Center listen on 127.0.0.1 only: put a reverse
+# proxy that terminates TLS in front of them. Redis and Qdrant are reachable
+# only from the stack's network, and both require a password or API key.
+#
+# One backend container per SQLite database: run states, recovery and
+# cancellation live in the process (see docs/deployment.md, "Scaling").
+
+name: koreai-prod
+
+x-service: &service
+  restart: unless-stopped
+  security_opt:
+    - no-new-privileges:true
+  logging:
+    driver: json-file
+    options:
+      max-size: 10m
+      max-file: "5"
+
+services:
+  backend:
+    <<: *service
+    image: ${BACKEND_IMAGE:-ghcr.io/kauand3v/koreai-backend}:${KOREAI_VERSION:?set KOREAI_VERSION to the release to deploy, e.g. 0.6.0}
+    read_only: true
+    tmpfs:
+      - /tmp
+    ports:
+      - "${BACKEND_BIND:-127.0.0.1}:${BACKEND_PORT:-8000}:8000"
+    env_file:
+      - path: ./production.env
+        required: true
+    environment:
+      # Fixed for production. Everything else comes from production.env.
+      ENVIRONMENT: production
+      AUTH_MODE: api_keys
+      SQLITE_PATH: /data/koreai.db
+      TOOLS_CONFIG_PATH: /config/tools.json
+      CACHE_BACKEND: redis
+      REDIS_URL_FILE: /run/secrets/redis_url
+      QDRANT_URL: http://qdrant:6333
+    volumes:
+      - backend_data:/data
+      - ./config:/config:ro
+      # Every secret file; production.env points <NAME>_FILE at them.
+      - ${KOREAI_SECRETS_DIR:-./secrets}:/run/secrets:ro
+    # The image's healthcheck asks /health (the process is alive); here the
+    # stack waits for /ready (database and cache answer) instead.
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=3).status == 200 else 1)"
+      interval: 15s
+      timeout: 5s
+      start_period: 20s
+      retries: 5
+    # Up to 10 s for open HTTP requests (UVICORN_TIMEOUT_GRACEFUL_SHUTDOWN)
+    # plus SHUTDOWN_GRACE_SECONDS (20 s) for runs and document ingestion.
+    stop_grace_period: 40s
+    depends_on:
+      redis:
+        condition: service_healthy
+      qdrant:
+        condition: service_started
+        required: false
+
+  frontend:
+    <<: *service
+    image: ${FRONTEND_IMAGE:-ghcr.io/kauand3v/koreai-frontend}:${KOREAI_VERSION:?set KOREAI_VERSION to the release to deploy, e.g. 0.6.0}
+    ports:
+      - "${FRONTEND_BIND:-127.0.0.1}:${FRONTEND_PORT:-3000}:3000"
+    environment:
+      API_URL: http://backend:8000
+    depends_on:
+      backend:
+        condition: service_healthy
+
+  # Cache only (LLM answers and embeddings): nothing is written to disk, and
+  # the oldest entries are evicted when it is full.
+  redis:
+    <<: *service
+    image: redis:${REDIS_VERSION:-8.12-alpine}
+    command:
+      - sh
+      - -c
+      - >-
+        exec docker-entrypoint.sh redis-server
+        --requirepass "$$(cat /run/secrets/redis_password)"
+        --save "" --appendonly no
+        --maxmemory ${REDIS_MAXMEMORY:-512mb} --maxmemory-policy allkeys-lru
+    secrets:
+      - redis_password
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - REDISCLI_AUTH="$$(cat /run/secrets/redis_password)" redis-cli ping | grep -q PONG
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  qdrant:
+    <<: *service
+    image: qdrant/qdrant:${QDRANT_VERSION:-v1.20.4}
+    profiles: ["knowledge"]
+    command:
+      - sh
+      - -c
+      - export QDRANT__SERVICE__API_KEY="$$(cat /run/secrets/qdrant_api_key)" && exec ./entrypoint.sh
+    secrets:
+      - qdrant_api_key
+    volumes:
+      - qdrant_data:/qdrant/storage
+
+secrets:
+  redis_password:
+    file: ${KOREAI_SECRETS_DIR:-./secrets}/redis_password
+  qdrant_api_key:
+    file: ${KOREAI_SECRETS_DIR:-./secrets}/qdrant_api_key
+
+volumes:
+  backend_data:
+  qdrant_data:

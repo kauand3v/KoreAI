@@ -5,6 +5,8 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  # The release workflow runs the whole CI before it publishes images.
+  workflow_call:
 
 permissions:
   contents: read
@@ -24,15 +26,21 @@ jobs:
     defaults:
       run:
         working-directory: backend
-    # Real Qdrant for tests/knowledge/test_qdrant_integration.py (skipped without
-    # QDRANT_TEST_URL). Same version as infrastructure/compose.
+    # Real Qdrant and Redis for tests/knowledge/test_qdrant_integration.py and
+    # tests/cache/test_redis_integration.py (skipped without QDRANT_TEST_URL or
+    # REDIS_TEST_URL). Same versions as infrastructure/compose.
     services:
       qdrant:
         image: qdrant/qdrant:v1.20.4
         ports:
           - 6333:6333
+      redis:
+        image: redis:8.12-alpine
+        ports:
+          - 6379:6379
     env:
       QDRANT_TEST_URL: http://localhost:6333
+      REDIS_TEST_URL: redis://localhost:6379/0
     steps:
       - uses: actions/checkout@v7
 
@@ -124,13 +132,19 @@ jobs:
         run: npm run build
 
   compose:
-    name: Docker (compose config + image builds + smoke test)
+    name: Docker (compose config + image builds + smoke tests)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
 
-      - name: Validate compose file
-        run: docker compose -f infrastructure/compose/docker-compose.yml config --quiet
+      - name: Validate compose files
+        run: |
+          docker compose -f infrastructure/compose/docker-compose.yml config --quiet
+          # The production file needs a release version and its env file.
+          touch infrastructure/compose/production.env
+          KOREAI_VERSION=0.0.0 docker compose -f infrastructure/compose/docker-compose.prod.yml \
+            --profile knowledge config --quiet
+          rm infrastructure/compose/production.env
 
       - name: Build backend image
         if: hashFiles('backend/pyproject.toml') != ''
@@ -145,3 +159,10 @@ jobs:
       - name: Build frontend image
         if: hashFiles('frontend/package-lock.json') != ''
         run: docker compose -f infrastructure/compose/docker-compose.yml build frontend
+
+      # The production stack with the images just built: secrets in files,
+      # Redis and Qdrant behind credentials, /ready, operator CLIs on a
+      # read-only filesystem and a graceful stop.
+      - name: Smoke test the production stack
+        if: hashFiles('backend/pyproject.toml') != '' && hashFiles('frontend/package-lock.json') != ''
+        run: infrastructure/compose/prod-smoke-test.sh

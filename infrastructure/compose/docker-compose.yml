@@ -1,4 +1,4 @@
-# KoreAI — local development stack (Phases 1-5).
+# KoreAI — local development stack (Phases 1-6). Production: docker-compose.prod.yml.
 #
 # Usage, from the repository root:
 #   cp infrastructure/compose/.env.example infrastructure/compose/.env   # optional
@@ -8,6 +8,7 @@
 #   backend   FastAPI app            http://localhost:8000  (GET /health)
 #   frontend  Control Center (Next)  http://localhost:3000
 #   qdrant    vector database        http://localhost:6333  (used when KNOWLEDGE_ENABLED=true)
+#   redis     cache                  localhost:6379         (LLM answers and embeddings)
 #   postgres  relational database    localhost:5432         (not used by the backend yet)
 #   ollama    local models (opt-in)  http://localhost:11434  -> add `--profile ollama`
 #
@@ -34,6 +35,28 @@ services:
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       OPENAI_BASE_URL: ${OPENAI_BASE_URL:-}
       LLM_TIMEOUT_SECONDS: ${LLM_TIMEOUT_SECONDS:-60}
+      # Provider routing and fallback (Phase 6). Hosted providers are used only
+      # with their key. MODEL_ROUTES gives agents their own model chains (JSON).
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      ANTHROPIC_BASE_URL: ${ANTHROPIC_BASE_URL:-}
+      ANTHROPIC_MAX_TOKENS: ${ANTHROPIC_MAX_TOKENS:-}
+      GOOGLE_API_KEY: ${GOOGLE_API_KEY:-}
+      GOOGLE_BASE_URL: ${GOOGLE_BASE_URL:-}
+      MODEL_ROUTES: ${MODEL_ROUTES:-}
+      LLM_CIRCUIT_FAILURES: ${LLM_CIRCUIT_FAILURES:-}
+      LLM_CIRCUIT_COOLDOWN_SECONDS: ${LLM_CIRCUIT_COOLDOWN_SECONDS:-}
+      # Distributed cache (Phase 6): embeddings are reused for 7 days, chat
+      # answers only when LLM_CACHE_TTL_SECONDS > 0. CACHE_BACKEND=none turns it off.
+      CACHE_BACKEND: ${CACHE_BACKEND:-redis}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      CACHE_KEY_PREFIX: ${CACHE_KEY_PREFIX:-}
+      CACHE_TIMEOUT_SECONDS: ${CACHE_TIMEOUT_SECONDS:-}
+      CACHE_MEMORY_MAX_ENTRIES: ${CACHE_MEMORY_MAX_ENTRIES:-}
+      LLM_CACHE_TTL_SECONDS: ${LLM_CACHE_TTL_SECONDS:-}
+      EMBEDDING_CACHE_TTL_SECONDS: ${EMBEDDING_CACHE_TTL_SECONDS:-}
+      # Graceful shutdown (Phase 6): seconds that running runs and document
+      # ingestion get to finish on `docker compose stop` (see stop_grace_period).
+      SHUTDOWN_GRACE_SECONDS: ${SHUTDOWN_GRACE_SECONDS:-20}
       # Agent runtime. Empty values use the backend defaults.
       MAX_PARALLEL_AGENTS: ${MAX_PARALLEL_AGENTS:-}
       MAX_PLAN_TASKS: ${MAX_PLAN_TASKS:-}
@@ -114,11 +137,15 @@ services:
     volumes:
       - backend_data:/data
       - ./config:/config:ro
+    # Up to 10 s for open HTTP requests plus SHUTDOWN_GRACE_SECONDS.
+    stop_grace_period: 40s
     depends_on:
       postgres:
         condition: service_healthy
       qdrant:
         condition: service_started
+      redis:
+        condition: service_healthy
 
   frontend:
     build:
@@ -141,6 +168,20 @@ services:
       - "${QDRANT_PORT:-6333}:6333"
     volumes:
       - qdrant_data:/qdrant/storage
+
+  # Cache only: nothing is written to disk. No password in development; the
+  # production stack (docker-compose.prod.yml) requires one.
+  redis:
+    image: redis:${REDIS_VERSION:-8.12-alpine}
+    restart: unless-stopped
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
+    ports:
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
 
   postgres:
     image: postgres:${POSTGRES_VERSION:-16-alpine}
