@@ -1,0 +1,75 @@
+"""Base interface every LLM provider adapter implements."""
+
+from __future__ import annotations
+
+import json
+from abc import ABC, abstractmethod
+from typing import Any
+
+import httpx
+
+from .errors import ProviderResponseError, ProviderUnavailableError, error_for_status
+from .types import ChatRequest, ChatResponse
+
+
+class LLMProvider(ABC):
+    """A backend able to run chat completions for one or more models.
+
+    Adapters must raise :class:`~app.core.llm.errors.ProviderError` subclasses
+    (never raw ``httpx`` exceptions) so the router can decide on fallback.
+    """
+
+    #: Name used in model references, e.g. ``ollama`` in ``ollama/llama3.1``.
+    name: str
+
+    @abstractmethod
+    async def chat(self, request: ChatRequest, model: str) -> ChatResponse:
+        """Run a chat completion with ``model`` on this provider."""
+
+    async def aclose(self) -> None:
+        """Release network resources. Default: nothing to release."""
+        return None
+
+
+class HTTPProvider(LLMProvider):
+    """Shared plumbing for adapters that talk JSON over HTTP."""
+
+    def __init__(
+        self,
+        base_url: str,
+        *,
+        headers: dict[str, str] | None = None,
+        timeout: float = 60.0,
+        client: httpx.AsyncClient | None = None,
+    ):
+        # A caller-supplied client (e.g. with a mock transport in tests) is used as is.
+        self._owns_client = client is None
+        self._client = client or httpx.AsyncClient(timeout=timeout)
+        self._base_url = base_url.rstrip("/")
+        self._headers = headers or {}
+
+    async def _post_json(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+        url = f"{self._base_url}{path}"
+        try:
+            response = await self._client.post(url, json=payload, headers=self._headers)
+        except httpx.TimeoutException as exc:
+            raise ProviderUnavailableError(self.name, f"timeout calling {url}") from exc
+        except httpx.HTTPError as exc:
+            raise ProviderUnavailableError(
+                self.name, f"network error calling {url}: {exc}"
+            ) from exc
+
+        if response.status_code >= 400:
+            raise error_for_status(self.name, response.status_code, response.text)
+
+        try:
+            data = response.json()
+        except json.JSONDecodeError as exc:
+            raise ProviderResponseError(self.name, "response is not valid JSON") from exc
+        if not isinstance(data, dict):
+            raise ProviderResponseError(self.name, "response JSON is not an object")
+        return data
+
+    async def aclose(self) -> None:
+        if self._owns_client:
+            await self._client.aclose()
