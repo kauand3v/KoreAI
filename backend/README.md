@@ -38,6 +38,7 @@ ruff format --check .
 | `app/tools/` | Tool registry, permissions, approval policy, executor, approvals, REST connectors, tools file. |
 | `app/integrations/slack/` | Slack client, Slack tools, mentions as an entry point, approval buttons, request signatures. |
 | `app/security/` | API keys and authentication, roles (`rbac.py`), tenant permissions (`tenants.py`), audit log, secret handling, code sandbox, operator CLI (`python -m app.security`). |
+| `app/multimodal/` | Phase 7.0 foundation, off by default: media formats and validation, error codes, temporary media storage, speech-to-text interface, consent records, media usage, runtime. No route yet. |
 
 `tests/test_package_layout.py` keeps that layout in place.
 
@@ -669,6 +670,9 @@ tools each tenant's runs may use (start from `tenants.example.json`):
 - Tools are narrowed, never widened: an agent calls a tool only if its grant
   in the tools file and its run's tenant both allow it. Other calls are
   refused by the executor and the tools are not shown to the model.
+- `"modalities"` (Phase 7) narrows media processing per tenant, among
+  `"audio"`, `"image"` and `"document"`, or `"*"` (the default); `[]` keeps
+  a tenant out. See [docs/multimodal.md](../docs/multimodal.md).
 - `default` covers tenants not listed and runs without a tenant; when
   omitted it allows everything. Without the file every tenant may use
   everything, as before.
@@ -940,6 +944,33 @@ REDIS_TEST_URL=redis://localhost:6379/0 pytest tests/cache/test_redis_integratio
 ```
 
 No test calls a model provider.
+
+## Multimodal foundation (Phase 7.0, `app/multimodal/`)
+
+Groundwork for voice, images and documents, with no user-facing feature:
+no route, no new dependency, and runs, agents, memory and tools are
+unchanged. With `MULTIMODAL_ENABLED=true` (needs `RUNS_API_ENABLED`) the
+backend builds the multimodal runtime, creates the `media_consents` and
+`media_usage` tables, prepares the temporary media directory and adds the
+optional `media_storage` readiness check; the OpenAPI document stays the
+same.
+
+| Variable | Purpose | Default |
+| --- | --- | --- |
+| `MULTIMODAL_ENABLED` | Build the multimodal foundation | `false` |
+| `MEDIA_TMP_DIR` / `MEDIA_TMP_MAX_AGE_SECONDS` | Temporary media directory (absolute, private) / age after which leftovers are swept | `/tmp/koreai-media` / `900` |
+| `MEDIA_MAX_ACTIVE` / `MEDIA_MAX_ACTIVE_PER_TENANT` | Media requests processed at once, in total / per tenant | `4` / `2` |
+| `AUDIO_MAX_BYTES` / `AUDIO_MIN_SECONDS` / `AUDIO_MAX_SECONDS` | Audio size and duration limits | `25000000` / `0.5` / `600` |
+| `AUDIO_FORMATS` | Accepted audio formats among `mp3`, `wav`, `ogg`, `flac`, `m4a` | all five |
+| `STT_MODEL` / `STT_FALLBACK_MODELS` / `STT_TIMEOUT_SECONDS` / `STT_REGION` | Speech-to-text chain, time limit per attempt, processing region shown in the notice | none / none / `120` / none |
+| `MEDIA_PRICES` | Prices per minute: `{"openai/gpt-transcribe": {"per_minute": 0.0045}}` | none |
+
+No speech-to-text adapter ships with Phase 7.0, so `STT_MODEL` stops the
+backend at startup until the voice stage adds one. Temporary storage and
+cleanup, error codes, consent and the data kept are described in
+[docs/multimodal.md](../docs/multimodal.md). Tests: `tests/multimodal/`,
+`tests/security/test_tenant_modalities.py` and
+`tests/test_services_multimodal.py`.
 
 ## `GET /health`
 

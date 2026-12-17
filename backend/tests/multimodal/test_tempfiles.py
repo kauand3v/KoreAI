@@ -1,0 +1,242 @@
+"""Temporary media: private workspaces, removed whatever happens, and swept."""
+
+import asyncio
+import os
+import stat
+
+import pytest
+
+from app.multimodal import TempMediaStore
+
+
+def mode(path) -> int:
+    return stat.S_IMODE(os.lstat(path).st_mode)
+
+
+class Clock:
+    def __init__(self, now: float = 1_000_000.0):
+        self.now = now
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def test_prepare_creates_a_private_root(media_root):
+    store = TempMediaStore(media_root)
+    assert store.prepare() == 0
+    assert media_root.is_dir() and mode(media_root) == 0o700
+
+
+def test_prepare_tightens_a_root_others_can_read(media_root):
+    media_root.mkdir()
+    os.chmod(media_root, 0o750)  # noqa: S103 - the insecure state under test
+    TempMediaStore(media_root).prepare()
+    assert mode(media_root) == 0o700
+
+
+def test_prepare_refuses_a_symlink_or_a_file(tmp_path):
+    target = tmp_path / "elsewhere"
+    target.mkdir()
+    link = tmp_path / "link"
+    link.symlink_to(target)
+    with pytest.raises(ValueError, match="symbolic link"):
+        TempMediaStore(link).prepare()
+    file = tmp_path / "file"
+    file.write_text("x")
+    with pytest.raises(ValueError, match="not a directory"):
+        TempMediaStore(file).prepare()
+
+
+def test_root_must_be_absolute_and_max_age_positive():
+    with pytest.raises(ValueError, match="absolute"):
+        TempMediaStore("relative/dir")
+    with pytest.raises(ValueError, match="positive"):
+        TempMediaStore("/media-root", max_age_seconds=0)
+
+
+def test_workspace_files_are_private_and_removed_after_use(media_root):
+    store = TempMediaStore(media_root)
+    store.prepare()
+
+    async def scenario():
+        async with store.workspace() as workspace:
+            path = await workspace.write(b"audio", suffix=".mp3")
+            assert path.read_bytes() == b"audio" and path.suffix == ".mp3"
+            assert mode(workspace.path) == 0o700 and mode(path) == 0o600
+            assert workspace.path.parent == media_root
+            assert store.active == 1
+            return workspace.path
+
+    used = asyncio.run(scenario())
+    assert not used.exists() and store.active == 0
+    assert list(media_root.iterdir()) == []
+
+
+def test_workspace_is_removed_after_an_error(media_root):
+    store = TempMediaStore(media_root)
+    store.prepare()
+    seen = {}
+
+    async def scenario():
+        async with store.workspace() as workspace:
+            seen["path"] = workspace.path
+            await workspace.write(b"audio", suffix=".wav")
+            raise RuntimeError("provider failed")
+
+    with pytest.raises(RuntimeError):
+        asyncio.run(scenario())
+    assert not seen["path"].exists() and list(media_root.iterdir()) == []
+
+
+def test_workspace_is_removed_when_the_request_is_cancelled(media_root):
+    store = TempMediaStore(media_root)
+    store.prepare()
+    seen = {}
+
+    async def request(started: asyncio.Event):
+        async with store.workspace() as workspace:
+            seen["path"] = workspace.path
+            await workspace.write(b"audio", suffix=".ogg")
+            started.set()
+            await asyncio.sleep(3600)
+
+    async def scenario():
+        started = asyncio.Event()
+        task = asyncio.create_task(request(started))
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(scenario())
+    assert not seen["path"].exists() and list(media_root.iterdir()) == []
+
+
+def test_workspace_is_removed_on_timeout(media_root):
+    store = TempMediaStore(media_root)
+    store.prepare()
+
+    async def scenario():
+        with pytest.raises(TimeoutError):
+            async with asyncio.timeout(0.01):
+                async with store.workspace() as workspace:
+                    await workspace.write(b"audio", suffix=".flac")
+                    await asyncio.sleep(3600)
+
+    asyncio.run(scenario())
+    assert list(media_root.iterdir()) == []
+
+
+@pytest.mark.parametrize("suffix", ["", "mp3", "../x", ".mp3/x", ".MP3", ".toolongsuffix"])
+def test_write_refuses_unsafe_suffixes(media_root, suffix):
+    store = TempMediaStore(media_root)
+    store.prepare()
+
+    async def scenario():
+        async with store.workspace() as workspace:
+            await workspace.write(b"x", suffix=suffix)
+
+    with pytest.raises(ValueError, match="suffix"):
+        asyncio.run(scenario())
+    assert list(media_root.iterdir()) == []
+
+
+def test_sweep_removes_only_old_entries_and_reports_them(media_root):
+    clock = Clock()
+    swept = []
+    store = TempMediaStore(media_root, max_age_seconds=900, clock=clock, on_sweep=swept.append)
+    store.prepare()
+    old_dir = media_root / "req-old"
+    old_dir.mkdir()
+    (old_dir / "a.mp3").write_bytes(b"x")
+    old_file = media_root / "stray.wav"
+    old_file.write_bytes(b"x")
+    new_dir = media_root / "req-new"
+    new_dir.mkdir()
+    for path in (old_dir, old_file):
+        os.utime(path, (clock.now - 1000, clock.now - 1000))
+    os.utime(new_dir, (clock.now - 10, clock.now - 10))
+    assert store.sweep() == 2
+    assert swept == [2]
+    assert sorted(p.name for p in media_root.iterdir()) == ["req-new"]
+
+
+def test_sweep_never_follows_links(media_root, tmp_path):
+    clock = Clock()
+    store = TempMediaStore(media_root, clock=clock)
+    store.prepare()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep.txt").write_text("keep")
+    link = media_root / "link"
+    link.symlink_to(outside)
+    os.utime(link, (clock.now - 5000, clock.now - 5000), follow_symlinks=False)
+    assert store.sweep() == 1
+    assert not link.exists() and (outside / "keep.txt").read_text() == "keep"
+
+
+def test_sweep_and_clear_leave_open_workspaces_alone(media_root):
+    store = TempMediaStore(media_root)
+    store.prepare()
+
+    async def scenario():
+        async with store.workspace() as workspace:
+            (media_root / "leftover").write_bytes(b"x")
+            assert store.clear() == 1
+            assert workspace.path.exists()
+
+    asyncio.run(scenario())
+    assert list(media_root.iterdir()) == []
+
+
+def test_prepare_sweeps_what_a_previous_process_left(media_root):
+    clock = Clock()
+    media_root.mkdir(mode=0o700)
+    left = media_root / "req-crashed"
+    left.mkdir()
+    os.utime(left, (clock.now - 2000, clock.now - 2000))
+    assert TempMediaStore(media_root, clock=clock).prepare() == 1
+
+
+def test_workspaces_trigger_a_sweep_at_most_every_half_max_age(media_root):
+    clock = Clock()
+    swept = []
+    store = TempMediaStore(media_root, max_age_seconds=100, clock=clock, on_sweep=swept.append)
+    store.prepare()
+
+    def leftover(name):
+        path = media_root / name
+        path.write_bytes(b"x")
+        os.utime(path, (clock.now - 500, clock.now - 500))
+
+    async def use():
+        async with store.workspace():
+            pass
+
+    leftover("a")
+    clock.now += 10
+    asyncio.run(use())
+    assert swept == []  # swept at prepare, less than 50 s ago
+    clock.now += 50
+    asyncio.run(use())
+    assert swept == [1]
+
+
+def test_a_failing_sweep_callback_does_not_break_the_sweep(media_root):
+    clock = Clock()
+
+    def broken(count):
+        raise RuntimeError("audit down")
+
+    store = TempMediaStore(media_root, clock=clock, on_sweep=broken)
+    store.prepare()
+    (media_root / "x").write_bytes(b"x")
+    os.utime(media_root / "x", (clock.now - 5000, clock.now - 5000))
+    assert store.sweep() == 1
+
+
+def test_check_writable(media_root):
+    store = TempMediaStore(media_root)
+    store.prepare()
+    store.check_writable()
+    assert list(media_root.iterdir()) == []

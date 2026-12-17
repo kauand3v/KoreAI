@@ -20,6 +20,7 @@ from app.core.logging import configure_logging
 from app.integrations.slack import SlackIntegration
 from app.knowledge import KnowledgeService
 from app.memory import ConversationStore
+from app.multimodal import MultimodalRuntime, install_error_handler
 from app.observability.metrics import Metrics
 from app.observability.middleware import RequestContextMiddleware
 from app.observability.usage import UsageMeter
@@ -58,17 +59,21 @@ class Services:
     stop_accepting: Callable[[], None] | None = None
     #: Dependencies checked by GET /ready, by name.
     checks: dict[str, ReadinessCheck] = field(default_factory=dict)
+    #: Present when MULTIMODAL_ENABLED is on (Phase 7.0 foundation).
+    multimodal: MultimodalRuntime | None = None
 
 
 ServicesFactory = Callable[[Settings], Services]
 
 
 def default_services(settings: Settings, metrics: Metrics | None = None) -> Services:
-    """Build the agent runtime, and memory, knowledge, tools and Slack when enabled."""
+    """Build the agent runtime, and memory, knowledge, tools, Slack and the
+    multimodal foundation when enabled."""
     from app.agents import BrowserSettings, GuardianAgent, GuardianPolicy
     from app.core.cache import Cache, CacheSettings, build_cache_backend
     from app.core.db import SQLiteDatabase
     from app.core.llm import LLMSettings, build_embedder, build_router, circuit_logger
+    from app.core.llm.circuit import CircuitBreakers
     from app.core.llm.pricing import PriceTable
     from app.integrations.slack import (
         SlackApprovalNotifier,
@@ -80,6 +85,7 @@ def default_services(settings: Settings, metrics: Metrics | None = None) -> Serv
     )
     from app.knowledge import DocumentStore, KnowledgeSettings, QdrantVectorStore
     from app.memory import MemorySettings, SQLiteRunStore
+    from app.multimodal import MultimodalSettings, build_multimodal_runtime
     from app.observability.usage import SQLiteUsageStore
     from app.orchestration import OrchestrationSettings, build_orchestrator
     from app.security import SandboxSettings, SQLiteAuditStore
@@ -223,6 +229,21 @@ def default_services(settings: Settings, metrics: Metrics | None = None) -> Serv
         if tooling is not None:
             tooling.executor.tenant_permissions = tenant_permissions
 
+    multimodal = None
+    if settings.multimodal_enabled:
+        # Speech models get their own breakers, with the chat models' thresholds.
+        multimodal = build_multimodal_runtime(
+            MultimodalSettings.from_env(),
+            db=db,
+            audit=audit_log,
+            tenant_permissions=tenant_permissions,
+            breakers=CircuitBreakers(
+                llm_settings.circuit_failures, llm_settings.circuit_cooldown_seconds
+            )
+            if llm_settings.circuit_failures > 0
+            else None,
+        )
+
     slack = None
     if slack_client is not None and (slack_settings.events_enabled or notifier is not None):
         slack = SlackIntegration(
@@ -248,6 +269,8 @@ def default_services(settings: Settings, metrics: Metrics | None = None) -> Serv
         await orchestrator.aclose()
         if knowledge_service is not None:
             await knowledge_service.aclose()
+        if multimodal is not None:
+            await multimodal.aclose()
         if tooling is not None:
             await tooling.aclose()
         if slack_client is not None:
@@ -261,11 +284,15 @@ def default_services(settings: Settings, metrics: Metrics | None = None) -> Serv
         orchestrator.accepting = False
         if knowledge_service is not None:
             knowledge_service.accepting = False
+        if multimodal is not None:
+            multimodal.stop_accepting()
 
     async def drain(grace_seconds: float) -> None:
         work = [orchestrator.drain(grace_seconds)]
         if knowledge_service is not None:
             work.append(knowledge_service.drain(grace_seconds))
+        if multimodal is not None:
+            work.append(multimodal.drain(grace_seconds))
         await asyncio.gather(*work)
 
     async def check_database() -> None:
@@ -279,6 +306,9 @@ def default_services(settings: Settings, metrics: Metrics | None = None) -> Serv
         checks["cache"] = ReadinessCheck(cache_backend.ping)
     if knowledge_service is not None:
         checks["vector_store"] = ReadinessCheck(knowledge_service.ping)
+    if multimodal is not None:
+        # Optional: without it media requests fail, runs still work.
+        checks["media_storage"] = ReadinessCheck(multimodal.check_ready)
 
     return Services(
         orchestrator=orchestrator,
@@ -293,6 +323,7 @@ def default_services(settings: Settings, metrics: Metrics | None = None) -> Serv
         drain=drain,
         stop_accepting=stop_accepting,
         checks=checks,
+        multimodal=multimodal,
     )
 
 
@@ -344,6 +375,7 @@ def create_app(
         app.state.knowledge = services.knowledge
         app.state.tooling = services.tooling
         app.state.slack = services.slack
+        app.state.multimodal = services.multimodal
         app.state.readiness_checks = services.checks
         app.state.started = True
         try:
@@ -379,6 +411,10 @@ def create_app(
         app.include_router(knowledge.router)
     if settings.tools_enabled:
         app.include_router(tools.router)
+    if settings.multimodal_enabled:
+        # Phase 7.0 adds no route; media errors answer with their code once
+        # routes raise them.
+        install_error_handler(app)
     return app
 
 

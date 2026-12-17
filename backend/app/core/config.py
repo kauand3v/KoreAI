@@ -95,6 +95,12 @@ class Settings(BaseSettings):
     # decided through /api/v1/approvals or Slack. Builds on the runs API.
     tools_enabled: bool = False
 
+    # Phase 7.0. MULTIMODAL_ENABLED: build the multimodal foundation
+    # (app.multimodal: temporary media storage, consent records, media usage,
+    # speech-to-text interface). It adds no route by itself. Builds on the
+    # runs API (same authentication).
+    multimodal_enabled: bool = False
+
     @classmethod
     def settings_customise_sources(
         cls,
@@ -151,6 +157,7 @@ class Settings(BaseSettings):
             ("MEMORY_ENABLED", self.memory_enabled),
             ("KNOWLEDGE_ENABLED", self.knowledge_enabled),
             ("TOOLS_ENABLED", self.tools_enabled),
+            ("MULTIMODAL_ENABLED", self.multimodal_enabled),
         ):
             if enabled and not self.runs_api_enabled:
                 raise ValueError(
