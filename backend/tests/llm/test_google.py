@@ -191,6 +191,134 @@ def test_signatures_and_results_are_sent_back():
     assert len(contents) == 3
 
 
+def test_gemini_call_ids_are_kept_and_marked_as_gemini_ids():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json=answer(
+                [
+                    {"functionCall": {"id": "g-1", **CALL_X}, "thoughtSignature": "sig-A"},
+                    {"functionCall": {"name": "crm__find", "args": {"q": "y"}}},
+                ]
+            ),
+        )
+
+    response = asyncio.run(provider(handler).chat(ask(), "m"))
+    first, second = response.tool_calls
+    assert (first.id, first.issued_by) == ("g-1", "google")
+    # No id from Gemini: one is made up here, and it is not sent to Gemini.
+    assert second.id.startswith("call_") and second.issued_by is None
+
+
+def test_gemini_call_ids_are_sent_back_on_the_calls_and_their_results():
+    # Gemini 3 gives every functionCall an id and wants it back on the call
+    # and on its functionResponse, which is how it matches parallel calls to
+    # the same function.
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["body"] = json_body(request)
+        return httpx.Response(200, json=answer([{"text": "found"}]))
+
+    calls = [
+        ToolCall(
+            id="g-1",
+            name="crm__find",
+            arguments={"q": "x"},
+            signature="sig-A",
+            issued_by="google",
+        ),
+        ToolCall(id="g-2", name="crm__find", arguments={"q": "y"}, issued_by="google"),
+    ]
+    request = ChatRequest(
+        messages=[
+            Message(role="user", content="find"),
+            Message(role="assistant", content="", tool_calls=calls),
+            Message(role="tool", content="y: 2", tool_call_id="g-2", name="crm__find"),
+            Message(role="tool", content="x: 1", tool_call_id="g-1", name="crm__find"),
+        ]
+    )
+    asyncio.run(provider(handler).chat(request, "m"))
+
+    contents = seen["body"]["contents"]
+    assert contents[1]["parts"] == [
+        {"functionCall": {"id": "g-1", **CALL_X}, "thoughtSignature": "sig-A"},
+        {"functionCall": {"id": "g-2", "name": "crm__find", "args": {"q": "y"}}},
+    ]
+    assert contents[2]["parts"] == [
+        {"functionResponse": {"id": "g-2", "name": "crm__find", "response": {"result": "y: 2"}}},
+        {"functionResponse": {"id": "g-1", "name": "crm__find", "response": {"result": "x: 1"}}},
+    ]
+
+
+def test_call_ids_from_another_provider_are_not_sent_to_gemini():
+    # After a fallback, the history can hold calls another provider made: their
+    # ids are not Gemini's, so only Gemini's own ids go back.
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["body"] = json_body(request)
+        return httpx.Response(200, json=answer([{"text": "ok"}]))
+
+    request = ChatRequest(
+        messages=[
+            Message(role="user", content="go"),
+            Message(
+                role="assistant",
+                content="",
+                tool_calls=[ToolCall(id="toolu_1", name="a", arguments={}, issued_by="anthropic")],
+            ),
+            Message(role="tool", content="1", tool_call_id="toolu_1", name="a"),
+            Message(
+                role="assistant",
+                content="",
+                tool_calls=[ToolCall(id="g-9", name="b", arguments={}, issued_by="google")],
+            ),
+            Message(role="tool", content="2", tool_call_id="g-9", name="b"),
+        ]
+    )
+    asyncio.run(provider(handler).chat(request, "m"))
+
+    contents = seen["body"]["contents"]
+    assert "id" not in contents[1]["parts"][0]["functionCall"]
+    assert "id" not in contents[2]["parts"][0]["functionResponse"]
+    assert contents[3]["parts"][0]["functionCall"]["id"] == "g-9"
+    assert contents[4]["parts"][0]["functionResponse"]["id"] == "g-9"
+
+
+def test_a_foreign_id_equal_to_a_gemini_id_from_another_turn_is_not_sent():
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["body"] = json_body(request)
+        return httpx.Response(200, json=answer([{"text": "ok"}]))
+
+    request = ChatRequest(
+        messages=[
+            Message(role="user", content="go"),
+            Message(
+                role="assistant",
+                content="",
+                tool_calls=[ToolCall(id="dup", name="a", arguments={}, issued_by="openai")],
+            ),
+            Message(role="tool", content="1", tool_call_id="dup", name="a"),
+            Message(
+                role="assistant",
+                content="",
+                tool_calls=[ToolCall(id="dup", name="b", arguments={}, issued_by="google")],
+            ),
+            Message(role="tool", content="2", tool_call_id="dup", name="b"),
+        ]
+    )
+    asyncio.run(provider(handler).chat(request, "m"))
+
+    contents = seen["body"]["contents"]
+    assert "id" not in contents[1]["parts"][0]["functionCall"]
+    assert "id" not in contents[2]["parts"][0]["functionResponse"]
+    assert contents[3]["parts"][0]["functionCall"]["id"] == "dup"
+    assert contents[4]["parts"][0]["functionResponse"]["id"] == "dup"
+
+
 def test_calls_made_by_another_model_get_the_documented_placeholder():
     seen = {}
 
@@ -351,6 +479,9 @@ def test_an_empty_gemini_answer_falls_back_to_the_next_model():
         answer([{"text": "hi"}], usageMetadata=[9, 4]),
         answer([{"text": "hi"}], usageMetadata={"promptTokenCount": "9"}),
         answer([{"text": "hi"}], usageMetadata={"thoughtsTokenCount": True}),
+        # Metadata that is not text: an unusable answer too, not a crash.
+        answer([{"text": "hi"}], finish=["STOP"]),
+        answer([{"text": "hi"}], modelVersion=7),
     ],
 )
 def test_malformed_answers_are_response_errors(payload):
@@ -359,3 +490,44 @@ def test_malformed_answers_are_response_errors(payload):
 
     with pytest.raises(ProviderResponseError):
         asyncio.run(provider(handler).chat(ask(), "m"))
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        answer([{"text": "hi"}], finish={"reason": "STOP"}),
+        answer([{"text": "hi"}], modelVersion=["gemini-test-001"]),
+    ],
+)
+def test_malformed_gemini_metadata_falls_back_to_the_next_model(payload):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=payload)
+
+    with pytest.raises(ProviderResponseError) as caught:
+        asyncio.run(provider(handler).chat(ask(), "m"))
+    # Billed (9 prompt, 4 answer and 2 thinking tokens) although unusable.
+    assert caught.value.usage.total_tokens == 15
+
+    backup = FakeProvider("openai")
+    router = ModelRouter(
+        ProviderRegistry([provider(handler), backup]), "google/m", ["openai/backup"]
+    )
+    response = asyncio.run(router.chat(ask()))
+    assert response.content == "openai:backup"
+    assert response.usage.total_tokens == 15  # the backup's own usage is 0
+
+
+def test_a_refusal_stays_final_whatever_the_model_name():
+    # The model name is checked after the refusal: an empty safety refusal
+    # with a malformed modelVersion is still a refusal, not retried elsewhere.
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=answer([], finish="SAFETY", modelVersion=7))
+
+    backup = FakeProvider("openai")
+    router = ModelRouter(
+        ProviderRegistry([provider(handler), backup]), "google/m", ["openai/backup"]
+    )
+    with pytest.raises(InvalidRequestError, match="SAFETY") as caught:
+        asyncio.run(router.chat(ask()))
+    assert caught.value.usage.total_tokens == 15
+    assert backup.calls == []

@@ -189,10 +189,10 @@ class RedisCache(CacheBackend):
 
     async def _call(self, awaitable: Any) -> Any:
         # The socket timeouts bound each network operation; this bounds the
-        # whole call (connection, retries, pipeline) so a slow Redis can never
-        # hold a request for long.
+        # whole call (connection, retries, pipeline) by the same limit, so a
+        # slow Redis never holds a request longer than CACHE_TIMEOUT_SECONDS.
         try:
-            return await asyncio.wait_for(awaitable, timeout=self._timeout * 2)
+            return await asyncio.wait_for(awaitable, timeout=self._timeout)
         except TimeoutError as exc:
             raise CacheError("redis timed out") from exc
         except CacheError:

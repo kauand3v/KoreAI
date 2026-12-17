@@ -170,7 +170,8 @@ messages answer them. Every adapter translates this to its API (OpenAI
 `tools` / `tool_calls` with JSON-text arguments, Ollama `tools` / `tool_calls`
 with object arguments and `tool_name`, Anthropic `tool_use` / `tool_result`
 blocks, Gemini `functionDeclarations` / `functionCall` / `functionResponse`
-parts). Arguments that are not a JSON object are kept as `invalid_arguments`
+parts; Gemini gets back the call ids it issued, on the call and on its
+result, but not ids another provider made before a fallback). Arguments that are not a JSON object are kept as `invalid_arguments`
 so the agent can tell the model. A model without tool support answers an
 error from its provider. Streaming is not implemented.
 

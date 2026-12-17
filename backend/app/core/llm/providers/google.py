@@ -155,25 +155,34 @@ class GoogleProvider(HTTPProvider):
                             call["name"],
                             call.get("args"),
                             signature=part.get("thoughtSignature"),
+                            provider=self.name,
                         )
                     )
                 except (KeyError, TypeError, AttributeError, ValueError) as exc:
                     raise ProviderResponseError(self.name, "malformed functionCall part") from exc
             elif isinstance(part.get("text"), str):
                 texts.append(part["text"])
+        # Unusable metadata: the router tries the next model and still counts
+        # the tokens this answer was billed.
         finish = candidate.get("finishReason")
+        if finish is not None and not isinstance(finish, str):
+            raise _unusable(self.name, "finishReason is not text", usage)
         if not texts and not calls and finish in REFUSAL_REASONS:
             raise refusal(self.name, f"no answer (finish reason {finish})", usage)
         # Any other empty answer is returned as is: the router counts it as
-        # this model failing and tries the next one.
+        # this model failing and tries the next one. The model name is checked
+        # after the refusal, so a refusal stays final whatever the name.
+        version = data.get("modelVersion")
+        if version is not None and not isinstance(version, str):
+            raise _unusable(self.name, "modelVersion is not text", usage)
 
         return ChatResponse(
             content="".join(texts),
             tool_calls=calls,
             provider=self.name,
-            model=data.get("modelVersion") or name,
+            model=version or name,
             usage=usage,
-            finish_reason=candidate.get("finishReason"),
+            finish_reason=finish,
         )
 
 
@@ -197,17 +206,24 @@ def _wire_contents(messages: list[Message]) -> tuple[str, list[dict[str, Any]]]:
     """Neutral messages as Gemini ``systemInstruction`` text and ``contents``."""
     system: list[str] = []
     contents: list[dict[str, Any]] = []
+    # Gemini wants its call ids back on the calls and their results (to match
+    # parallel calls). Only ids Gemini issued are sent: a call's own issuer
+    # decides, and a result is matched against the Gemini ids of the turn it
+    # answers, so an id another provider made (after a fallback) is left out
+    # even if it equals a Gemini id from another turn.
+    turn_ids: set[str] = set()
     for message in messages:
         if message.role == "system":
             system.append(message.content)
             continue
         if message.role == "tool":
-            part = {
-                "functionResponse": {
-                    "name": message.name or "",
-                    "response": {"result": message.content},
-                }
+            response: dict[str, Any] = {
+                "name": message.name or "",
+                "response": {"result": message.content},
             }
+            if message.tool_call_id in turn_ids:
+                response["id"] = message.tool_call_id
+            part = {"functionResponse": response}
             last = contents[-1] if contents else None
             if last is not None and last["role"] == "user" and _only_responses(last):
                 last["parts"].append(part)
@@ -215,11 +231,18 @@ def _wire_contents(messages: list[Message]) -> tuple[str, list[dict[str, Any]]]:
                 contents.append({"role": "user", "parts": [part]})
             continue
         role = "model" if message.role == "assistant" else "user"
+        if role == "model":
+            turn_ids = {
+                call.id for call in message.tool_calls if call.issued_by == GoogleProvider.name
+            }
         parts: list[dict[str, Any]] = []
         if message.content:
             parts.append({"text": message.content})
         for index, call in enumerate(message.tool_calls if role == "model" else ()):
-            part: dict[str, Any] = {"functionCall": {"name": call.name, "args": call.arguments}}
+            function_call: dict[str, Any] = {"name": call.name, "args": call.arguments}
+            if call.issued_by == GoogleProvider.name:
+                function_call["id"] = call.id
+            part: dict[str, Any] = {"functionCall": function_call}
             if call.signature:
                 part["thoughtSignature"] = call.signature
             elif index == 0 and not any(c.signature for c in message.tool_calls):
@@ -231,6 +254,13 @@ def _wire_contents(messages: list[Message]) -> tuple[str, list[dict[str, Any]]]:
             parts.append({"text": ""})
         contents.append({"role": role, "parts": parts})
     return "\n\n".join(system), contents
+
+
+def _unusable(provider: str, message: str, usage: Usage) -> ProviderResponseError:
+    """A retryable error for an answer that cannot be used, with its billed tokens."""
+    error = ProviderResponseError(provider, message)
+    error.usage = usage
+    return error
 
 
 def _only_responses(content: dict[str, Any]) -> bool:
