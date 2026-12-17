@@ -83,19 +83,26 @@ provider), it goes into a workspace of the temporary media store:
 3. **Removal at the end of the request, whatever happens.** The workspace
    is removed when its request ends: success, error, timeout, client
    disconnect or cancellation. The removal runs in a `finally` block and
-   does not await, so a second cancellation cannot skip it.
+   does not await, so a second cancellation cannot skip it. A file write
+   runs in a thread that a cancellation cannot stop: if the request is
+   cancelled during one, the workspace is removed as soon as the write has
+   finished, instead of racing it.
 4. **Sweep of leftovers.** A crash can leave a workspace behind. At startup,
    then every `MEDIA_TMP_MAX_AGE_SECONDS / 2` in the background (also when
    no request arrives), and when a workspace is opened if a sweep is due,
    the store's own entries (`req-*` workspaces and `ready-*` readiness
    probes) older than `MEDIA_TMP_MAX_AGE_SECONDS` that no request holds are
    removed (links are removed, never followed). Nothing else under the root
-   is ever touched. Each sweep that removed something is logged and audited
-   as `media.temp_swept` (actor `system`, with the count).
+   is ever touched, and nothing is swept unless the root was prepared and is
+   still a private directory: a root replaced since (by a link or a shared
+   directory) is not swept, and preparing it again on next use refuses it.
+   Each sweep that removed something is logged and audited as
+   `media.temp_swept` (actor `system`, with the count).
 5. **Shutdown.** On a shutdown signal new media requests are refused (`503`,
    code `shutting_down`); requests in progress get `SHUTDOWN_GRACE_SECONDS`;
-   then the background sweep stops and every workspace left under the root
-   is removed.
+   then the background sweep stops (a round in progress is let finish) and
+   every workspace left under the root is removed. If that cleanup fails,
+   the error is logged and the rest of the shutdown still runs.
 6. **Readiness.** With the flag on, `GET /ready` reports `media_storage`
    (whether a workspace can be created). It is optional: when it fails,
    media requests fail but runs keep working, so the instance stays ready

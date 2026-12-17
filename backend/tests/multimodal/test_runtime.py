@@ -4,6 +4,7 @@ drain, build from settings, and no media left in storage or logs."""
 import asyncio
 import logging
 import os
+import threading
 
 import pytest
 
@@ -326,3 +327,55 @@ def test_the_pieces_together_leave_no_media_in_storage_or_logs(media_root, tmp_p
     assert SENTINEL_TEXT not in caplog.text and "SENTINEL-AUDIO" not in caplog.text
     assert SENTINEL_TEXT not in "".join(e.model_dump_json() for e in audit.list(tenant_id="acme"))
     assert list(media_root.iterdir()) == []
+
+
+def test_aclose_waits_for_a_sweep_in_progress_before_the_final_cleanup(media_root):
+    runtime = build_multimodal_runtime(settings_for(media_root))
+    runtime.sweep_interval_seconds = 0.01
+    entered, release = threading.Event(), threading.Event()
+    order = []
+
+    def sweep(*, max_age_seconds=None):
+        if max_age_seconds is None:  # the background round
+            entered.set()
+            release.wait(5)
+            order.append("sweep")
+        else:
+            order.append("clear")
+        return 0
+
+    runtime.temp.sweep = sweep
+
+    async def scenario():
+        runtime.start()
+        assert await asyncio.to_thread(entered.wait, 5)
+        closing = asyncio.create_task(runtime.aclose())
+        await asyncio.sleep(0.05)
+        assert not closing.done()
+        release.set()
+        await closing
+
+    asyncio.run(scenario())
+    assert order == ["sweep", "clear"]
+
+
+def test_aclose_finishes_when_the_directory_cannot_be_cleared(media_root, caplog):
+    provider = EchoProvider()
+    runtime = build_multimodal_runtime(
+        settings_for(media_root, stt_model="fake/model"), speech_providers={"fake": provider}
+    )
+
+    def clear():
+        raise PermissionError("denied")
+
+    runtime.temp.clear = clear
+    asyncio.run(runtime.aclose())
+    assert provider.closed
+    assert "temporary media could not be cleared at shutdown error=PermissionError" in caplog.text
+
+
+def test_aclose_after_storage_was_never_available(tmp_path):
+    mount = tmp_path / "mount"
+    mount.write_text("not mounted yet")
+    runtime = build_multimodal_runtime(settings_for(mount / "media"))
+    asyncio.run(runtime.aclose())

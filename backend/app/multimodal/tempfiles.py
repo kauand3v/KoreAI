@@ -9,7 +9,9 @@ under ``MEDIA_TMP_DIR``:
   file in it is created exclusively with mode ``0600`` and a random name;
 - the directory is removed when the request ends, whatever the outcome:
   success, error, timeout or cancellation (the removal runs in ``finally``
-  and does not await, so a second cancellation cannot skip it);
+  and does not await, so a second cancellation cannot skip it); a write
+  still running in its thread when the request is cancelled is let finish,
+  and the directory is removed as soon as it has;
 - what a crashed process left behind is removed by a sweep, at startup,
   every ``max_age / 2`` seconds while the app runs (also when idle), and
   when a workspace is opened if a sweep is due: workspaces older than
@@ -17,7 +19,11 @@ under ``MEDIA_TMP_DIR``:
 - at shutdown every workspace left under the root is removed.
 
 Sweeps only ever remove the store's own entries (names starting with
-``req-`` or ``ready-``); anything else under the root is left alone.
+``req-`` or ``ready-``); anything else under the root is left alone. A
+sweep runs only on a root that was prepared and is still a private
+directory: if the root has since been replaced (a link, a shared
+directory) nothing is swept and the store prepares it again on next use,
+which refuses it.
 
 ``MEDIA_TMP_DIR`` must be a directory of its own: not a symbolic link, and
 not a shared directory such as ``/tmp`` itself (world-writable or sticky),
@@ -62,6 +68,11 @@ class TempWorkspace:
 
     def __init__(self, path: Path):
         self.path = path
+        self._writes: set[asyncio.Future[Path]] = set()
+
+    def pending_writes(self) -> list[asyncio.Future[Path]]:
+        """Writes still running in their threads."""
+        return [write for write in self._writes if not write.done()]
 
     def _write(self, data: bytes, suffix: str) -> Path:
         if not _SUFFIX.fullmatch(suffix):
@@ -75,8 +86,16 @@ class TempWorkspace:
 
     async def write(self, data: bytes, *, suffix: str) -> Path:
         """Write ``data`` to a new file in the workspace and return its path.
-        ``suffix`` is a short extension such as ``.mp3``."""
-        return await asyncio.to_thread(self._write, data, suffix)
+        ``suffix`` is a short extension such as ``.mp3``.
+
+        The write runs in a thread, which a cancellation cannot stop: the
+        caller is released at once, and the workspace waits for the thread
+        before it removes its directory."""
+        write = asyncio.ensure_future(asyncio.to_thread(self._write, data, suffix))
+        self._writes.add(write)
+        write.add_done_callback(self._writes.discard)
+        write.add_done_callback(_consume)
+        return await asyncio.shield(write)
 
 
 class TempMediaStore:
@@ -129,9 +148,16 @@ class TempMediaStore:
         if stat.S_IMODE(info.st_mode) & 0o077:
             # Keep the media of other requests private to this process's user.
             self.root.chmod(0o700)
-        removed = self.sweep()
+        removed = self._sweep(self.max_age_seconds)
         self.prepared = True
         return removed
+
+    def _root_is_private_dir(self) -> bool:
+        try:
+            info = self.root.lstat()
+        except FileNotFoundError:
+            return False
+        return stat.S_ISDIR(info.st_mode) and not info.st_mode & (stat.S_IWOTH | stat.S_ISVTX)
 
     def check_writable(self) -> None:
         """Raise when a workspace cannot be created (readiness check)."""
@@ -144,8 +170,19 @@ class TempMediaStore:
         """Remove the store's own entries under the root that are older than
         the maximum age and that no open workspace holds.
         ``max_age_seconds=0`` removes all of them. Other entries are never
-        touched."""
-        max_age = self.max_age_seconds if max_age_seconds is None else max_age_seconds
+        touched, and nothing is swept unless the root was prepared and is
+        still a private directory."""
+        if not self.prepared:
+            return 0
+        if not self._root_is_private_dir():
+            # Replaced or removed since it was prepared: prepare it again on
+            # next use (which refuses a link or a shared directory).
+            self.prepared = False
+            logger.error("temporary media root changed since it was prepared; not swept")
+            return 0
+        return self._sweep(self.max_age_seconds if max_age_seconds is None else max_age_seconds)
+
+    def _sweep(self, max_age: float) -> int:
         now = self._clock()
         self._last_sweep = now
         removed = 0
@@ -199,12 +236,23 @@ class TempMediaStore:
                 "temporary media storage is unavailable", code="media_storage_unavailable"
             ) from None
         self._active.add(path)
+        workspace = TempWorkspace(path)
         try:
-            yield TempWorkspace(path)
+            yield workspace
         finally:
             self._active.discard(path)
-            if not _remove(path):
-                logger.error("temporary media workspace could not be removed")
+            pending = workspace.pending_writes()
+            if pending:
+                # Cancelled during a write: remove the directory once the
+                # last thread writing into it has finished.
+                def remove_when_written(_: object) -> None:
+                    if not workspace.pending_writes():
+                        _remove_workspace(path)
+
+                for write in pending:
+                    write.add_done_callback(remove_when_written)
+            else:
+                _remove_workspace(path)
 
     def clear(self) -> int:
         """Remove every workspace under the root that no request holds
@@ -214,6 +262,18 @@ class TempMediaStore:
 
 def _name(exc: BaseException) -> str:
     return type(exc).__name__
+
+
+def _consume(future: asyncio.Future[Path]) -> None:
+    # Mark a failure as seen: when its caller was cancelled nobody else reads
+    # it, and asyncio would log it with its message.
+    if not future.cancelled():
+        future.exception()
+
+
+def _remove_workspace(path: Path) -> None:
+    if not _remove(path):
+        logger.error("temporary media workspace could not be removed")
 
 
 def _remove(path: Path) -> bool:

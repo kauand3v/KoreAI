@@ -3,10 +3,11 @@
 import asyncio
 import os
 import stat
+import threading
 
 import pytest
 
-from app.multimodal import MediaUnavailableError, TempMediaStore
+from app.multimodal import MediaUnavailableError, TempMediaStore, TempWorkspace
 
 
 def mode(path) -> int:
@@ -291,4 +292,70 @@ def test_check_writable(media_root):
     store = TempMediaStore(media_root)
     store.prepare()
     store.check_writable()
+    assert list(media_root.iterdir()) == []
+
+
+def test_sweep_needs_a_prepared_root_that_is_still_private(media_root, tmp_path):
+    clock = Clock()
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    theirs = elsewhere / "req-theirs"
+    theirs.mkdir()
+    os.utime(theirs, (clock.now - 5000, clock.now - 5000))
+    store = TempMediaStore(media_root, clock=clock)
+    media_root.mkdir()
+    (media_root / "req-old").mkdir()
+    os.utime(media_root / "req-old", (clock.now - 5000, clock.now - 5000))
+    assert store.sweep() == 0 and store.clear() == 0  # not prepared yet
+    assert (media_root / "req-old").exists()
+
+    store.prepare()
+    media_root.rmdir()
+    media_root.symlink_to(elsewhere)  # replaced after it was prepared
+    assert store.clear() == 0
+    assert theirs.exists() and not store.prepared
+
+    async def use():
+        async with store.workspace():
+            pass
+
+    with pytest.raises(MediaUnavailableError, match="unavailable"):
+        asyncio.run(use())  # preparing again refuses the link
+    assert theirs.exists()
+
+
+def test_a_write_cancelled_in_its_thread_is_removed_once_it_finishes(media_root, monkeypatch):
+    store = TempMediaStore(media_root)
+    store.prepare()
+    started, release = threading.Event(), threading.Event()
+    original = TempWorkspace._write
+
+    def slow_write(self, data, suffix):
+        started.set()
+        release.wait(5)
+        return original(self, data, suffix)
+
+    monkeypatch.setattr(TempWorkspace, "_write", slow_write)
+    seen = {}
+
+    async def request():
+        async with store.workspace() as workspace:
+            seen["path"] = workspace.path
+            await workspace.write(b"secret audio", suffix=".wav")
+
+    async def scenario():
+        task = asyncio.create_task(request())
+        assert await asyncio.to_thread(started.wait, 5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert seen["path"].exists()  # the thread is still writing into it
+        release.set()
+        for _ in range(500):
+            if not seen["path"].exists():
+                break
+            await asyncio.sleep(0.01)
+
+    asyncio.run(scenario())
+    assert not seen["path"].exists()
     assert list(media_root.iterdir()) == []

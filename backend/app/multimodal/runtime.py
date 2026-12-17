@@ -115,6 +115,7 @@ class MultimodalRuntime:
         #: How often the background sweep runs (see :meth:`start`).
         self.sweep_interval_seconds = temp.max_age_seconds / 2
         self._sweeper: asyncio.Task[None] | None = None
+        self._sweep_round: asyncio.Future[int] | None = None
 
     def allows(self, tenant_id: str | None, modality: Modality) -> bool:
         if self.tenant_permissions is None:
@@ -158,11 +159,11 @@ class MultimodalRuntime:
     async def _sweep_periodically(self) -> None:
         while True:
             await asyncio.sleep(self.sweep_interval_seconds)
-            try:
-                await asyncio.to_thread(self.temp.sweep)
-            except Exception as exc:
-                # The next round tries again; readiness reports a lasting fault.
-                logger.error("temporary media sweep failed error=%s: %s", type(exc).__name__, exc)
+            # The sweep runs in a thread, which cancelling this task cannot
+            # stop: aclose() waits for the round in progress instead.
+            self._sweep_round = asyncio.ensure_future(asyncio.to_thread(self.temp.sweep))
+            self._sweep_round.add_done_callback(_report_sweep_failure)
+            await asyncio.wait([self._sweep_round])
 
     def stop_accepting(self) -> None:
         self.accepting = False
@@ -191,9 +192,30 @@ class MultimodalRuntime:
         if self._sweeper is not None:
             self._sweeper.cancel()
             await asyncio.wait([self._sweeper])
+        if self._sweep_round is not None and not self._sweep_round.done():
+            # Finish the sweep in progress before the final cleanup, and
+            # before the database its audit entry goes to is closed.
+            await asyncio.wait([self._sweep_round])
         if self.speech is not None:
             await self.speech.aclose()
-        self.temp.clear()
+        try:
+            self.temp.clear()
+        except OSError as exc:
+            # The rest of the shutdown (tools, cache, database) must still run.
+            logger.error(
+                "temporary media could not be cleared at shutdown error=%s: %s",
+                type(exc).__name__,
+                exc,
+            )
+
+
+def _report_sweep_failure(round_: asyncio.Future[int]) -> None:
+    # The next round tries again; readiness reports a lasting fault.
+    if round_.cancelled():
+        return
+    exc = round_.exception()
+    if exc is not None:
+        logger.error("temporary media sweep failed error=%s: %s", type(exc).__name__, exc)
 
 
 def build_multimodal_runtime(
