@@ -101,6 +101,11 @@ class Settings(BaseSettings):
     # runs API (same authentication).
     multimodal_enabled: bool = False
 
+    # Phase 7.1. VOICE_ENABLED: audio upload and transcription under
+    # /api/v1/audio (app.api.routes.audio). Needs MULTIMODAL_ENABLED and a
+    # speech model (STT_MODEL).
+    voice_enabled: bool = False
+
     @classmethod
     def settings_customise_sources(
         cls,
@@ -163,6 +168,8 @@ class Settings(BaseSettings):
                 raise ValueError(
                     f"{flag} requires RUNS_API_ENABLED (it uses the same authentication)"
                 )
+        if self.voice_enabled and not self.multimodal_enabled:
+            raise ValueError("VOICE_ENABLED requires MULTIMODAL_ENABLED")
         return self
 
 

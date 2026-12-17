@@ -14,8 +14,13 @@ and multimodal workflows), with no user-facing feature of its own:
 - :mod:`.tempfiles`: private temporary workspaces removed when their
   request ends, and a sweep for leftovers (:class:`TempMediaStore`).
 - :mod:`.speech`: the provider-neutral speech-to-text interface and router
-  (:class:`SpeechToTextProvider`, :class:`SpeechRouter`). No adapter ships
-  with Phase 7.0.
+  (:class:`SpeechToTextProvider`, :class:`SpeechRouter`).
+- :mod:`.providers`: the speech-to-text adapters (OpenAI, Phase 7.1) and
+  :func:`build_speech_providers`.
+- :mod:`.upload`: bounded ``multipart/form-data`` parsing in memory, with no
+  spooling to disk (:func:`read_upload`).
+- :mod:`.duration`: the duration read from an audio file's headers
+  (:func:`probe_duration`).
 - :mod:`.consent`: versioned processing notices and recorded consent
   (:class:`ProcessingNotice`, :class:`ConsentRegistry`).
 - :mod:`.usage`: per-minute usage and cost of media processing
@@ -23,9 +28,10 @@ and multimodal workflows), with no user-facing feature of its own:
 - :mod:`.runtime`: how all of it joins the service lifecycle
   (:class:`MultimodalRuntime`, built when ``MULTIMODAL_ENABLED`` is on).
 
-Media content is never stored in the database, logged or cached. Phase 7.0
-adds no route and changes no existing behaviour; with ``MULTIMODAL_ENABLED``
-off (the default) nothing here is built.
+Media content is never stored in the database, logged or cached. With
+``MULTIMODAL_ENABLED`` off (the default) nothing here is built. The audio
+routes of Phase 7.1 (:mod:`app.api.routes.audio`) are mounted only when
+``VOICE_ENABLED`` is on too.
 """
 
 from .config import MultimodalSettings
@@ -38,6 +44,7 @@ from .consent import (
     SQLiteConsentStore,
 )
 from .errors import (
+    ClientDisconnectedError,
     ConsentRequiredError,
     MediaBusyError,
     MediaError,
@@ -46,10 +53,14 @@ from .errors import (
     MediaTooLargeError,
     MediaUnavailableError,
     ModalityNotAllowedError,
+    NoSpeechError,
+    NoticeOutdatedError,
     ProviderFailureError,
     ProviderMisconfiguredError,
     ProviderTimeoutError,
+    TranscriptRejectedError,
     UnsupportedMediaTypeError,
+    UploadTimeoutError,
     install_error_handler,
 )
 from .formats import FORMATS, FORMATS_BY_NAME, MediaFormat, Modality, detect_format, formats_for
@@ -70,6 +81,7 @@ from .validation import MediaDescriptor, MediaLimits, check_duration, identify, 
 __all__ = [
     "FORMATS",
     "FORMATS_BY_NAME",
+    "ClientDisconnectedError",
     "ConsentRecord",
     "ConsentRegistry",
     "ConsentRequiredError",
@@ -95,6 +107,8 @@ __all__ = [
     "ModalityNotAllowedError",
     "MultimodalRuntime",
     "MultimodalSettings",
+    "NoSpeechError",
+    "NoticeOutdatedError",
     "ProcessingNotice",
     "ProviderFailureError",
     "ProviderMisconfiguredError",
@@ -106,8 +120,10 @@ __all__ = [
     "TempMediaStore",
     "TempWorkspace",
     "Transcript",
+    "TranscriptRejectedError",
     "TranscriptionRequest",
     "UnsupportedMediaTypeError",
+    "UploadTimeoutError",
     "build_multimodal_runtime",
     "check_duration",
     "detect_format",

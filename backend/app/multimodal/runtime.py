@@ -16,8 +16,11 @@ request. It refuses work while shutting down (``503``), checks the tenant's
 allowed modalities (``403``), applies the concurrency limits (``429``) and
 yields a private temporary workspace that is removed when the block ends.
 
-Phase 7.0 adds no route: nothing calls the runtime yet, so turning the flag
-on changes no API. Runs, agents, memory and tools are unchanged.
+Phase 7.0 adds no route. Phase 7.1 adds the audio routes
+(:mod:`app.api.routes.audio`, behind ``VOICE_ENABLED``), which use the
+runtime's :attr:`MultimodalRuntime.audio_notice` and its ``guardian`` (the
+Guardian's output rules, applied to transcripts). Runs, agents, memory and
+tools are unchanged.
 """
 
 from __future__ import annotations
@@ -26,6 +29,7 @@ import asyncio
 import logging
 from collections.abc import AsyncIterator, Iterator, Mapping
 from contextlib import asynccontextmanager, contextmanager
+from typing import TYPE_CHECKING
 
 from app.core.db import SQLiteDatabase
 from app.core.llm.circuit import CircuitBreakers
@@ -33,12 +37,15 @@ from app.security.audit import AuditLog
 from app.security.tenants import TenantPermissions
 
 from .config import MultimodalSettings
-from .consent import ConsentRegistry, InMemoryConsentStore, SQLiteConsentStore
+from .consent import ConsentRegistry, InMemoryConsentStore, ProcessingNotice, SQLiteConsentStore
 from .errors import MediaBusyError, MediaUnavailableError, ModalityNotAllowedError
 from .formats import Modality
 from .speech import SpeechRouter, SpeechToTextProvider
 from .tempfiles import TempMediaStore, TempWorkspace
 from .usage import InMemoryMediaUsageStore, MediaPriceTable, MediaUsageMeter, SQLiteMediaUsageStore
+
+if TYPE_CHECKING:
+    from app.agents.guardian import GuardianAgent
 
 logger = logging.getLogger(__name__)
 
@@ -100,6 +107,7 @@ class MultimodalRuntime:
         usage: MediaUsageMeter,
         speech: SpeechRouter | None = None,
         tenant_permissions: TenantPermissions | None = None,
+        guardian: GuardianAgent | None = None,
     ):
         self.settings = settings
         self.temp = temp
@@ -107,6 +115,12 @@ class MultimodalRuntime:
         self.usage = usage
         self.speech = speech
         self.tenant_permissions = tenant_permissions
+        #: Checks transcripts with the Guardian's output rules (credentials,
+        #: blocked patterns) before they are returned.
+        self.guardian = guardian
+        #: What callers accept before audio goes to the speech provider;
+        #: ``None`` without a speech model.
+        self.audio_notice = audio_notice(settings)
         self.slots = MediaSlots(settings.max_active, settings.max_active_per_tenant)
         #: False from a shutdown signal on: new media work is refused (503).
         self.accepting = True
@@ -209,6 +223,36 @@ class MultimodalRuntime:
             )
 
 
+def audio_notice(settings: MultimodalSettings) -> ProcessingNotice | None:
+    """The processing notice for audio, from the speech chain, the region and
+    ``AUDIO_NOTICE_EXTRA``. Any change to them changes its version."""
+    chain = settings.speech_chain()
+    if not chain:
+        return None
+    destinations = ", or if it is unavailable, ".join(
+        f"{ref.provider} (model {ref.model})" for ref in chain
+    )
+    region = f", which processes it in {settings.stt_region}" if settings.stt_region else ""
+    minutes = max(1, round(settings.tmp_max_age_seconds / 60))
+    text = (
+        f"Your audio file is sent to the speech-to-text provider {destinations}{region}, "
+        "to be transcribed. This server keeps the audio only in temporary storage while "
+        "your request is processed and deletes it when the request ends (at the latest "
+        f"{minutes} minutes later if the server stops unexpectedly). It does not store the "
+        "transcript: the text is returned to you only. Deleting the local copy does not "
+        "delete anything the provider received: the provider's own data retention terms "
+        "for its transcription service apply."
+    )
+    if settings.audio_notice_extra:
+        text = f"{text}\n\n{settings.audio_notice_extra.strip()}"
+    return ProcessingNotice(
+        modality=Modality.AUDIO,
+        providers=tuple(str(ref) for ref in chain),
+        region=settings.stt_region,
+        text=text,
+    )
+
+
 def _report_sweep_failure(round_: asyncio.Future[int]) -> None:
     # The next round tries again; readiness reports a lasting fault.
     if round_.cancelled():
@@ -227,6 +271,7 @@ def build_multimodal_runtime(
     speech_providers: Mapping[str, SpeechToTextProvider] | None = None,
     breakers: CircuitBreakers | None = None,
     prices: MediaPriceTable | None = None,
+    guardian: GuardianAgent | None = None,
 ) -> MultimodalRuntime:
     """Build the runtime and prepare its temporary directory (sweeping what a
     previous process left). ``speech_providers`` are the speech-to-text
@@ -275,4 +320,5 @@ def build_multimodal_runtime(
         ),
         speech=speech,
         tenant_permissions=tenant_permissions,
+        guardian=guardian,
     )

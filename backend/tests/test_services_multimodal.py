@@ -109,9 +109,31 @@ def test_tenant_permissions_reach_the_runtime(tmp_path, monkeypatch):
 
 
 def test_a_speech_model_without_an_adapter_stops_startup(tmp_path, monkeypatch):
-    monkeypatch.setenv("STT_MODEL", "openai/gpt-transcribe")
+    # Phase 7.1 ships the OpenAI adapter only.
+    monkeypatch.setenv("STT_MODEL", "anthropic/some-model")
     with pytest.raises(ValueError, match="no speech-to-text adapter"):
         default_services(settings(tmp_path, multimodal_enabled=True))
+
+
+def test_an_openai_speech_model_needs_its_key(tmp_path, monkeypatch):
+    monkeypatch.setenv("STT_MODEL", "openai/gpt-transcribe")
+    with pytest.raises(ValueError, match="set OPENAI_API_KEY"):
+        default_services(settings(tmp_path, multimodal_enabled=True))
+
+
+def test_an_openai_speech_model_builds_the_adapter(tmp_path, monkeypatch):
+    from app.multimodal.providers import OpenAISpeechProvider
+
+    monkeypatch.setenv("STT_MODEL", "openai/gpt-transcribe")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    services = default_services(settings(tmp_path, multimodal_enabled=True))
+    try:
+        speech = services.multimodal.speech
+        assert isinstance(speech.providers["openai"], OpenAISpeechProvider)
+        assert services.multimodal.audio_notice is not None
+        assert services.multimodal.guardian is not None
+    finally:
+        asyncio.run(services.close())
 
 
 def test_the_api_is_the_same_with_the_flag_on(tmp_path):
