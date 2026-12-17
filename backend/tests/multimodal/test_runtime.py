@@ -201,10 +201,82 @@ def test_aclose_closes_speech_and_clears_the_directory(media_root):
     runtime = build_multimodal_runtime(
         settings_for(media_root, stt_model="fake/model"), speech_providers={"fake": provider}
     )
-    (media_root / "stray").write_bytes(b"x")
+    (media_root / "req-stray").write_bytes(b"x")
     asyncio.run(runtime.check_ready())
     asyncio.run(runtime.aclose())
     assert provider.closed and list(media_root.iterdir()) == []
+
+
+def test_storage_unavailable_at_startup_does_not_stop_the_build(tmp_path, caplog):
+    mount = tmp_path / "mount"
+    mount.write_text("not mounted yet")
+    runtime = build_multimodal_runtime(settings_for(mount / "media"))
+    assert "temporary media storage is unavailable at startup" in caplog.text
+    with pytest.raises(OSError):
+        asyncio.run(runtime.check_ready())
+
+    async def use():
+        async with runtime.processing("acme", Modality.AUDIO):
+            pass
+
+    with pytest.raises(MediaUnavailableError) as err:
+        asyncio.run(use())
+    assert (err.value.status_code, err.value.code) == (503, "media_storage_unavailable")
+    assert runtime.slots.active == 0
+
+
+def test_a_shared_temporary_directory_stops_the_build(media_root):
+    media_root.mkdir()
+    os.chmod(media_root, 0o1777)  # noqa: S103 - a shared directory like /tmp
+    with pytest.raises(ValueError, match="directory of its own"):
+        build_multimodal_runtime(settings_for(media_root))
+
+
+def test_the_background_sweep_runs_without_requests_and_stops_on_close(media_root):
+    runtime = build_multimodal_runtime(settings_for(media_root))
+    runtime.sweep_interval_seconds = 0.01
+    crashed = media_root / "req-crashed"  # left by a process that died
+    crashed.mkdir()
+    os.utime(crashed, (1, 1))
+
+    async def scenario():
+        runtime.start()
+        assert runtime.sweeping
+        for _ in range(200):
+            if not crashed.exists():
+                break
+            await asyncio.sleep(0.01)
+        await runtime.aclose()
+
+    asyncio.run(scenario())
+    assert not crashed.exists() and not runtime.sweeping
+
+
+def test_a_failing_background_sweep_is_logged_and_tried_again(media_root, caplog):
+    runtime = build_multimodal_runtime(settings_for(media_root))
+    runtime.sweep_interval_seconds = 0.01
+    calls = []
+
+    def sweep(*, max_age_seconds=None):
+        if max_age_seconds is None:  # a periodic sweep, not the one at shutdown
+            calls.append(1)
+            if len(calls) == 1:
+                raise PermissionError("denied")
+        return 0
+
+    runtime.temp.sweep = sweep
+
+    async def scenario():
+        runtime.start()
+        for _ in range(200):
+            if len(calls) >= 2:
+                break
+            await asyncio.sleep(0.01)
+        await runtime.aclose()
+
+    asyncio.run(scenario())
+    assert len(calls) >= 2
+    assert "temporary media sweep failed error=PermissionError" in caplog.text
 
 
 def test_the_pieces_together_leave_no_media_in_storage_or_logs(media_root, tmp_path, caplog):

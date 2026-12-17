@@ -20,6 +20,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+import threading
 from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Protocol
@@ -84,25 +85,31 @@ class ConsentStore(Protocol):
 
 
 class InMemoryConsentStore:
+    """Consent records in a dict. Safe to call from several threads."""
+
     def __init__(self) -> None:
         self._records: dict[tuple[str, str, str, str], ConsentRecord] = {}
+        self._lock = threading.Lock()
 
     def add(self, record: ConsentRecord) -> None:
         key = (record.tenant_id, record.principal_id, record.modality.value, record.notice_version)
-        self._records[key] = record.model_copy()
+        with self._lock:
+            self._records[key] = record.model_copy()
 
     def has(
         self, tenant_id: str, principal_id: str, modality: Modality, notice_version: str
     ) -> bool:
-        return (tenant_id, principal_id, modality.value, notice_version) in self._records
+        with self._lock:
+            return (tenant_id, principal_id, modality.value, notice_version) in self._records
 
     def remove(self, tenant_id: str, principal_id: str, modality: Modality) -> int:
-        keys = [
-            key for key in self._records if key[:3] == (tenant_id, principal_id, modality.value)
-        ]
-        for key in keys:
-            del self._records[key]
-        return len(keys)
+        with self._lock:
+            keys = [
+                key for key in self._records if key[:3] == (tenant_id, principal_id, modality.value)
+            ]
+            for key in keys:
+                del self._records[key]
+            return len(keys)
 
 
 SCHEMA = """
@@ -154,7 +161,11 @@ class SQLiteConsentStore:
 
 
 class ConsentRegistry:
-    """Accept, check and revoke consent, with an audit trail."""
+    """Accept, check and revoke consent, with an audit trail.
+
+    Each change and its audit entry are made under one lock, so the audit
+    trail lists accepts and revocations in the order they changed the store,
+    even when calls overlap in several threads."""
 
     def __init__(
         self,
@@ -166,6 +177,7 @@ class ConsentRegistry:
         self.store = store
         self.audit = audit
         self._clock = clock
+        self._lock = threading.Lock()
 
     def accept(
         self, *, tenant_id: str, principal_id: str, notice: ProcessingNotice
@@ -178,16 +190,17 @@ class ConsentRegistry:
             notice_version=notice.version,
             accepted_at=self._clock(),
         )
-        self.store.add(record)
-        if self.audit is not None:
-            self.audit.record(
-                "consent.accepted",
-                actor=principal_id,
-                tenant_id=tenant_id,
-                target_type="notice",
-                target_id=notice.version,
-                details={"modality": notice.modality.value},
-            )
+        with self._lock:
+            self.store.add(record)
+            if self.audit is not None:
+                self.audit.record(
+                    "consent.accepted",
+                    actor=principal_id,
+                    tenant_id=tenant_id,
+                    target_type="notice",
+                    target_id=notice.version,
+                    details={"modality": notice.modality.value},
+                )
         return record
 
     def has_accepted(self, *, tenant_id: str, principal_id: str, notice: ProcessingNotice) -> bool:
@@ -204,14 +217,15 @@ class ConsentRegistry:
             )
 
     def revoke(self, *, tenant_id: str, principal_id: str, modality: Modality) -> int:
-        removed = self.store.remove(tenant_id, principal_id, modality)
-        if self.audit is not None:
-            self.audit.record(
-                "consent.revoked",
-                actor=principal_id,
-                tenant_id=tenant_id,
-                target_type="modality",
-                target_id=modality.value,
-                details={"records": removed},
-            )
+        with self._lock:
+            removed = self.store.remove(tenant_id, principal_id, modality)
+            if self.audit is not None:
+                self.audit.record(
+                    "consent.revoked",
+                    actor=principal_id,
+                    tenant_id=tenant_id,
+                    target_type="modality",
+                    target_id=modality.value,
+                    details={"records": removed},
+                )
         return removed

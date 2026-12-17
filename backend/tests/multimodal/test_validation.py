@@ -2,6 +2,7 @@
 
 import asyncio
 import math
+import tracemalloc
 
 import pytest
 
@@ -166,3 +167,19 @@ def test_durations_outside_the_limits_are_refused():
 def test_durations_within_the_limits_are_returned():
     assert check_duration(0.5, AUDIO) == 0.5
     assert check_duration(600, AUDIO) == 600
+
+
+def test_read_limited_does_not_copy_a_chunk_that_passes_the_limit():
+    big = b"x" * 8_000_000  # allocated before measuring
+
+    async def one_big_chunk():
+        yield big
+
+    tracemalloc.start()
+    try:
+        with pytest.raises(MediaTooLargeError):
+            asyncio.run(read_limited(one_big_chunk(), max_bytes=1_000))
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 1_000_000

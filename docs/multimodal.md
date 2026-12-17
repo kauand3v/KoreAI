@@ -45,8 +45,8 @@ Media settings are read only when `MULTIMODAL_ENABLED=true`, which needs
 | Variable | Purpose | Default |
 | --- | --- | --- |
 | `MULTIMODAL_ENABLED` | Build the multimodal foundation | `false` |
-| `MEDIA_TMP_DIR` | Absolute directory for temporary media files | `/tmp/koreai-media` |
-| `MEDIA_TMP_MAX_AGE_SECONDS` | Age after which a leftover entry is swept (60 to 86400) | `900` |
+| `MEDIA_TMP_DIR` | Absolute directory of its own for temporary media files (`/tmp` itself is refused) | `/tmp/koreai-media` |
+| `MEDIA_TMP_MAX_AGE_SECONDS` | Age after which a leftover workspace is swept (60 to 86400); the background sweep runs every half of it | `900` |
 | `MEDIA_MAX_ACTIVE` / `MEDIA_MAX_ACTIVE_PER_TENANT` | Media requests processed at once, in total / per tenant (empty: no per-tenant limit) | `4` / `2` |
 | `AUDIO_MAX_BYTES` | Largest audio upload, in bytes | `25000000` |
 | `AUDIO_MIN_SECONDS` / `AUDIO_MAX_SECONDS` | Accepted audio duration | `0.5` / `600` |
@@ -69,12 +69,13 @@ or a backup, and is not kept after the request that brought it. When a step
 needs the content as a file (to read its duration, or to send it to a
 provider), it goes into a workspace of the temporary media store:
 
-1. **Location.** `MEDIA_TMP_DIR`, which must be an absolute path and not a
-   symbolic link. The backend creates it with mode `0700` (and tightens it
-   to `0700` if others could read it). In the production Compose stack
-   `/tmp` is a `tmpfs`, so the default `/tmp/koreai-media` lives in memory
-   and never reaches the `/data` volume or its backups. Keep it off
-   persistent or shared volumes.
+1. **Location.** `MEDIA_TMP_DIR`, which must be an absolute path, not a
+   symbolic link, and a directory of its own: a shared directory such as
+   `/tmp` itself (world-writable or sticky) stops startup. The backend
+   creates it with mode `0700` (and tightens it to `0700` if others could
+   read it). In the production Compose stack `/tmp` is a `tmpfs`, so the
+   default `/tmp/koreai-media` lives in memory and never reaches the `/data`
+   volume or its backups. Keep it off persistent or shared volumes.
 2. **One workspace per request.** A directory with a random name and mode
    `0700`; files in it are created exclusively (never overwriting, never
    through a link) with mode `0600` and random names. The client's file
@@ -84,18 +85,26 @@ provider), it goes into a workspace of the temporary media store:
    disconnect or cancellation. The removal runs in a `finally` block and
    does not await, so a second cancellation cannot skip it.
 4. **Sweep of leftovers.** A crash can leave a workspace behind. At startup,
-   and then at most every `MEDIA_TMP_MAX_AGE_SECONDS / 2` when a workspace
-   is opened, entries older than `MEDIA_TMP_MAX_AGE_SECONDS` that no request
-   holds are removed (links are removed, never followed). Each sweep that
-   removed something is logged and audited as `media.temp_swept` (actor
-   `system`, with the count).
+   then every `MEDIA_TMP_MAX_AGE_SECONDS / 2` in the background (also when
+   no request arrives), and when a workspace is opened if a sweep is due,
+   the store's own entries (`req-*` workspaces and `ready-*` readiness
+   probes) older than `MEDIA_TMP_MAX_AGE_SECONDS` that no request holds are
+   removed (links are removed, never followed). Nothing else under the root
+   is ever touched. Each sweep that removed something is logged and audited
+   as `media.temp_swept` (actor `system`, with the count).
 5. **Shutdown.** On a shutdown signal new media requests are refused (`503`,
    code `shutting_down`); requests in progress get `SHUTDOWN_GRACE_SECONDS`;
-   then everything left under the root is removed.
+   then the background sweep stops and every workspace left under the root
+   is removed.
 6. **Readiness.** With the flag on, `GET /ready` reports `media_storage`
    (whether a workspace can be created). It is optional: when it fails,
    media requests fail but runs keep working, so the instance stays ready
-   and reports `degraded`.
+   and reports `degraded`. If the directory cannot be prepared at startup
+   because the file system refuses (a mount not there yet, no permission),
+   the backend still starts: media requests answer
+   `media_storage_unavailable` (`503`) and the check fails until the
+   directory can be prepared, which is tried again on each use and each
+   readiness check.
 
 Deleting the local file does not delete anything a provider received: what
 a provider keeps is governed by that provider's terms for the endpoint
@@ -121,7 +130,9 @@ succeed later carry `Retry-After`.
 | `consent_required` | 428 | The caller has not accepted the current processing notice |
 | `too_many_media_requests` | 429 | The concurrency limit is reached |
 | `provider_misconfigured` | 502 | Every provider refused the configured credentials |
+| `provider_error` | 502 | A provider adapter failed in a way it does not describe (a bug); not retried elsewhere |
 | `media_unavailable` / `shutting_down` | 503 | No provider could answer (an open circuit gives `Retry-After`), or the server is stopping |
+| `media_storage_unavailable` | 503 | Temporary media storage cannot be used (see "Readiness" above) |
 | `provider_timeout` | 504 | Every provider timed out |
 
 ## Speech-to-text interface
@@ -138,6 +149,9 @@ invalid requests mean the same for speech as for chat. Consumers only use
   unusable answers, and does not retry an invalid request elsewhere;
 - refuses an empty transcript (`no_speech_detected`) without trying the
   next model;
+- turns an unexpected error in an adapter (a bug) into `provider_error`
+  without trying the next model, dropping the original error so that a
+  message quoting the provider's answer cannot reach logs or traces;
 - never caches: text derived from audio is not written to Redis or memory
   caches;
 - logs failures with provider, model and error type only, never the

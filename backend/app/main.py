@@ -376,6 +376,8 @@ def create_app(
         app.state.tooling = services.tooling
         app.state.slack = services.slack
         app.state.multimodal = services.multimodal
+        if services.multimodal is not None:
+            services.multimodal.start()
         app.state.readiness_checks = services.checks
         app.state.started = True
         try:

@@ -27,7 +27,9 @@ code                               status  meaning
                                            processing notice
 ``too_many_media_requests``        429     the concurrency limit is reached
 ``provider_misconfigured``         502     the provider refused the credentials
+``provider_error``                 502     the provider adapter failed unexpectedly
 ``media_unavailable``              503     shutting down, or no provider could answer
+``media_storage_unavailable``      503     temporary media storage cannot be used
 ``provider_timeout``               504     the provider did not answer in time
 =================================  ======  ===========================================
 """
@@ -111,6 +113,13 @@ class MediaBusyError(MediaError):
 class ProviderMisconfiguredError(MediaError):
     status_code = 502
     default_code = "provider_misconfigured"
+
+
+class ProviderFailureError(MediaError):
+    """The provider adapter failed in a way it does not describe (a bug)."""
+
+    status_code = 502
+    default_code = "provider_error"
 
 
 class MediaUnavailableError(MediaError):

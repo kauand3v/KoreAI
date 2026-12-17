@@ -80,9 +80,10 @@ async def read_limited(
             raise MediaTooLargeError(f"the upload is larger than {max_bytes} bytes")
     data = bytearray()
     async for chunk in chunks:
-        data += chunk
-        if len(data) > max_bytes:
+        # Checked before copying, so memory never holds more than the limit.
+        if len(data) + len(chunk) > max_bytes:
             raise MediaTooLargeError(f"the upload is larger than {max_bytes} bytes")
+        data += chunk
     return bytes(data)
 
 

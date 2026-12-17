@@ -6,7 +6,7 @@ import stat
 
 import pytest
 
-from app.multimodal import TempMediaStore
+from app.multimodal import MediaUnavailableError, TempMediaStore
 
 
 def mode(path) -> int:
@@ -45,6 +45,42 @@ def test_prepare_refuses_a_symlink_or_a_file(tmp_path):
     file.write_text("x")
     with pytest.raises(ValueError, match="not a directory"):
         TempMediaStore(file).prepare()
+
+
+@pytest.mark.parametrize("shared_mode", [0o1777, 0o777, 0o1700])
+def test_prepare_refuses_a_shared_directory_and_leaves_it_as_it_was(media_root, shared_mode):
+    media_root.mkdir()
+    os.chmod(media_root, shared_mode)  # noqa: S103 - a shared directory like /tmp
+    (media_root / "someone-else").write_text("keep")
+    with pytest.raises(ValueError, match="directory of its own"):
+        TempMediaStore(media_root).prepare()
+    assert stat.S_IMODE(os.lstat(media_root).st_mode) == shared_mode
+    assert (media_root / "someone-else").read_text() == "keep"
+
+
+def test_storage_that_cannot_be_prepared_is_retried_on_next_use(tmp_path):
+    mount = tmp_path / "mount"
+    mount.write_text("not mounted yet")  # the root's parent is not a directory
+    store = TempMediaStore(mount / "media")
+    with pytest.raises(OSError):
+        store.prepare()
+    assert not store.prepared
+    with pytest.raises(OSError):
+        store.check_writable()
+
+    async def use():
+        async with store.workspace() as workspace:
+            return workspace.path.parent
+
+    with pytest.raises(MediaUnavailableError) as err:
+        asyncio.run(use())
+    assert (err.value.status_code, err.value.code) == (503, "media_storage_unavailable")
+
+    mount.unlink()
+    mount.mkdir()  # the mount appears
+    store.check_writable()
+    assert store.prepared and mode(mount / "media") == 0o700
+    assert asyncio.run(use()) == mount / "media"
 
 
 def test_root_must_be_absolute_and_max_age_positive():
@@ -149,16 +185,32 @@ def test_sweep_removes_only_old_entries_and_reports_them(media_root):
     old_dir = media_root / "req-old"
     old_dir.mkdir()
     (old_dir / "a.mp3").write_bytes(b"x")
-    old_file = media_root / "stray.wav"
-    old_file.write_bytes(b"x")
+    old_probe = media_root / "ready-old"
+    old_probe.mkdir()
     new_dir = media_root / "req-new"
     new_dir.mkdir()
-    for path in (old_dir, old_file):
+    for path in (old_dir, old_probe):
         os.utime(path, (clock.now - 1000, clock.now - 1000))
     os.utime(new_dir, (clock.now - 10, clock.now - 10))
     assert store.sweep() == 2
     assert swept == [2]
     assert sorted(p.name for p in media_root.iterdir()) == ["req-new"]
+
+
+def test_sweep_and_clear_never_touch_what_the_store_did_not_create(media_root):
+    clock = Clock()
+    store = TempMediaStore(media_root, clock=clock)
+    store.prepare()
+    (media_root / "notes.txt").write_text("keep")
+    (media_root / "data").mkdir()
+    (media_root / "data" / "db.sqlite").write_bytes(b"keep")
+    (media_root / "xreq-1").mkdir()
+    for name in ("notes.txt", "data", "xreq-1"):
+        os.utime(media_root / name, (clock.now - 5000, clock.now - 5000))
+    assert store.sweep() == 0
+    assert store.clear() == 0
+    assert sorted(p.name for p in media_root.iterdir()) == ["data", "notes.txt", "xreq-1"]
+    assert (media_root / "data" / "db.sqlite").read_bytes() == b"keep"
 
 
 def test_sweep_never_follows_links(media_root, tmp_path):
@@ -168,7 +220,7 @@ def test_sweep_never_follows_links(media_root, tmp_path):
     outside = tmp_path / "outside"
     outside.mkdir()
     (outside / "keep.txt").write_text("keep")
-    link = media_root / "link"
+    link = media_root / "req-link"
     link.symlink_to(outside)
     os.utime(link, (clock.now - 5000, clock.now - 5000), follow_symlinks=False)
     assert store.sweep() == 1
@@ -181,7 +233,7 @@ def test_sweep_and_clear_leave_open_workspaces_alone(media_root):
 
     async def scenario():
         async with store.workspace() as workspace:
-            (media_root / "leftover").write_bytes(b"x")
+            (media_root / "req-leftover").write_bytes(b"x")
             assert store.clear() == 1
             assert workspace.path.exists()
 
@@ -213,7 +265,7 @@ def test_workspaces_trigger_a_sweep_at_most_every_half_max_age(media_root):
         async with store.workspace():
             pass
 
-    leftover("a")
+    leftover("req-a")
     clock.now += 10
     asyncio.run(use())
     assert swept == []  # swept at prepare, less than 50 s ago
@@ -230,8 +282,8 @@ def test_a_failing_sweep_callback_does_not_break_the_sweep(media_root):
 
     store = TempMediaStore(media_root, clock=clock, on_sweep=broken)
     store.prepare()
-    (media_root / "x").write_bytes(b"x")
-    os.utime(media_root / "x", (clock.now - 5000, clock.now - 5000))
+    (media_root / "req-x").write_bytes(b"x")
+    os.utime(media_root / "req-x", (clock.now - 5000, clock.now - 5000))
     assert store.sweep() == 1
 
 

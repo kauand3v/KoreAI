@@ -7,7 +7,9 @@ speech model is configured) and the concurrency limits. It plugs into the
 same lifecycle as the orchestrator and the knowledge service
 (:class:`app.main.Services`): it stops accepting new media work on a
 shutdown signal, waits for work in progress during the grace period, and
-removes every temporary file when it closes.
+removes every temporary file when it closes. While the app runs,
+:meth:`MultimodalRuntime.start` sweeps stale temporary media every
+``MEDIA_TMP_MAX_AGE_SECONDS / 2``, even when no request arrives.
 
 :meth:`MultimodalRuntime.processing` is the one way to handle media in a
 request. It refuses work while shutting down (``503``), checks the tenant's
@@ -110,6 +112,9 @@ class MultimodalRuntime:
         self.accepting = True
         self._idle = asyncio.Event()
         self._idle.set()
+        #: How often the background sweep runs (see :meth:`start`).
+        self.sweep_interval_seconds = temp.max_age_seconds / 2
+        self._sweeper: asyncio.Task[None] | None = None
 
     def allows(self, tenant_id: str | None, modality: Modality) -> bool:
         if self.tenant_permissions is None:
@@ -138,6 +143,27 @@ class MultimodalRuntime:
                     # released right after this block).
                     self._idle.set()
 
+    @property
+    def sweeping(self) -> bool:
+        """Whether the background sweep is running."""
+        return self._sweeper is not None and not self._sweeper.done()
+
+    def start(self) -> None:
+        """Start sweeping stale temporary media in the background, so what a
+        crashed process left is removed on time even when no request comes.
+        Called by the app at startup (it needs a running event loop)."""
+        if self._sweeper is None or self._sweeper.done():
+            self._sweeper = asyncio.create_task(self._sweep_periodically(), name="media-temp-sweep")
+
+    async def _sweep_periodically(self) -> None:
+        while True:
+            await asyncio.sleep(self.sweep_interval_seconds)
+            try:
+                await asyncio.to_thread(self.temp.sweep)
+            except Exception as exc:
+                # The next round tries again; readiness reports a lasting fault.
+                logger.error("temporary media sweep failed error=%s: %s", type(exc).__name__, exc)
+
     def stop_accepting(self) -> None:
         self.accepting = False
 
@@ -162,6 +188,9 @@ class MultimodalRuntime:
         await asyncio.to_thread(self.temp.check_writable)
 
     async def aclose(self) -> None:
+        if self._sweeper is not None:
+            self._sweeper.cancel()
+            await asyncio.wait([self._sweeper])
         if self.speech is not None:
             await self.speech.aclose()
         self.temp.clear()
@@ -179,7 +208,13 @@ def build_multimodal_runtime(
 ) -> MultimodalRuntime:
     """Build the runtime and prepare its temporary directory (sweeping what a
     previous process left). ``speech_providers`` are the speech-to-text
-    adapters available by provider name; ``STT_MODEL`` must name one of them."""
+    adapters available by provider name; ``STT_MODEL`` must name one of them.
+
+    A temporary directory that must not be used (``ValueError``) stops
+    startup. One the file system refuses for now (``OSError``, e.g. a mount
+    not there yet) does not: the backend starts, media requests answer
+    ``media_storage_unavailable`` and the ``media_storage`` readiness check
+    fails until the directory can be prepared on next use."""
 
     def on_sweep(count: int) -> None:
         if audit is not None:
@@ -197,7 +232,15 @@ def build_multimodal_runtime(
     temp = TempMediaStore(
         settings.tmp_dir, max_age_seconds=settings.tmp_max_age_seconds, on_sweep=on_sweep
     )
-    temp.prepare()
+    try:
+        temp.prepare()
+    except OSError as exc:
+        logger.error(
+            "temporary media storage is unavailable at startup; media requests fail "
+            "until it can be prepared error=%s: %s",
+            type(exc).__name__,
+            exc,
+        )
     return MultimodalRuntime(
         settings,
         temp=temp,

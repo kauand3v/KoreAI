@@ -12,7 +12,8 @@ The router tries the models of ``STT_MODEL`` and ``STT_FALLBACK_MODELS`` in
 order, each with ``STT_TIMEOUT_SECONDS``, behind a circuit breaker per model
 (the same breaker as chat models). It falls back on outages, timeouts, rate
 limits, rejected credentials and unusable answers; an invalid request
-(the audio itself) is not retried elsewhere. There is no cache: text
+(the audio itself) is not retried elsewhere, and neither is an unexpected
+error in an adapter (a bug), which answers ``provider_error`` (502). There is no cache: text
 derived from audio is never written to Redis or memory caches.
 
 Nothing here logs audio or transcribed text: failures are logged with the
@@ -42,6 +43,7 @@ from app.core.llm.types import ModelRef
 from .errors import (
     MediaRejectedError,
     MediaUnavailableError,
+    ProviderFailureError,
     ProviderMisconfiguredError,
     ProviderTimeoutError,
 )
@@ -179,12 +181,20 @@ class SpeechRouter:
                 self._failed(ref, ticket, _describe(exc))
                 failures.append("unavailable")
                 continue
-            except Exception:
+            except Exception as exc:
                 # A bug in an adapter is not an outage: free the breaker's
-                # probe slot and let the error surface.
+                # probe slot and do not try another model. The original error
+                # is dropped, not chained: it may quote the provider's answer
+                # (the transcribed text), which must not reach logs or traces.
                 if self.breakers is not None:
                     self.breakers.release(ref, ticket)
-                raise
+                logger.error(
+                    "speech provider failed unexpectedly provider=%s model=%s error=%s",
+                    ref.provider,
+                    ref.model,
+                    type(exc).__name__,
+                )
+                raise ProviderFailureError("the speech provider failed unexpectedly") from None
             if self.breakers is not None:
                 self.breakers.success(ref, ticket)
             if not transcript.text.strip():
@@ -212,5 +222,9 @@ class SpeechRouter:
         for provider in self.providers.values():
             try:
                 await provider.aclose()
-            except Exception:
-                logger.exception("closing speech provider %s failed", provider.name)
+            except Exception as exc:
+                logger.error(
+                    "closing speech provider failed provider=%s error=%s",
+                    provider.name,
+                    type(exc).__name__,
+                )

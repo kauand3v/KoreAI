@@ -10,14 +10,24 @@ under ``MEDIA_TMP_DIR``:
 - the directory is removed when the request ends, whatever the outcome:
   success, error, timeout or cancellation (the removal runs in ``finally``
   and does not await, so a second cancellation cannot skip it);
-- what a crashed process left behind is removed by a sweep, at startup and
-  then at most every ``max_age / 2`` seconds when a workspace is opened:
-  entries older than ``MEDIA_TMP_MAX_AGE_SECONDS`` that no request holds;
-- at shutdown everything left under the root is removed.
+- what a crashed process left behind is removed by a sweep, at startup,
+  every ``max_age / 2`` seconds while the app runs (also when idle), and
+  when a workspace is opened if a sweep is due: workspaces older than
+  ``MEDIA_TMP_MAX_AGE_SECONDS`` that no request holds;
+- at shutdown every workspace left under the root is removed.
 
-In the production Compose stack ``/tmp`` is a ``tmpfs`` (memory), so the
-default root ``/tmp/koreai-media`` never reaches a disk or a backup. The
-root must not be a symbolic link and is kept private (``0700``).
+Sweeps only ever remove the store's own entries (names starting with
+``req-`` or ``ready-``); anything else under the root is left alone.
+
+``MEDIA_TMP_DIR`` must be a directory of its own: not a symbolic link, and
+not a shared directory such as ``/tmp`` itself (world-writable or sticky),
+which is refused. It is kept private (``0700``). In the production Compose
+stack ``/tmp`` is a ``tmpfs`` (memory), so the default root
+``/tmp/koreai-media`` never reaches a disk or a backup.
+
+If the root cannot be prepared at startup (a mount missing, no permission),
+the store tries again when it is next used; until then opening a workspace
+answers ``media_storage_unavailable`` (503) and the readiness check fails.
 """
 
 from __future__ import annotations
@@ -35,10 +45,15 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+from .errors import MediaUnavailableError
+
 logger = logging.getLogger(__name__)
 
 _SUFFIX = re.compile(r"^\.[a-z0-9]{1,8}$")
 _WORKSPACE_PREFIX = "req-"
+_PROBE_PREFIX = "ready-"
+#: The only entries a sweep may remove.
+_OWN_PREFIXES = (_WORKSPACE_PREFIX, _PROBE_PREFIX)
 
 
 class TempWorkspace:
@@ -85,6 +100,8 @@ class TempMediaStore:
         self.on_sweep = on_sweep
         self._active: set[Path] = set()
         self._last_sweep: float | None = None
+        #: True once :meth:`prepare` has succeeded.
+        self.prepared = False
 
     @property
     def active(self) -> int:
@@ -93,7 +110,9 @@ class TempMediaStore:
 
     def prepare(self) -> int:
         """Create the root if needed, check it, and sweep it. Returns how many
-        stale entries were removed. Called at startup."""
+        stale entries were removed. Called at startup, and again on next use
+        if it failed. Raises ``ValueError`` for a root that must not be used
+        and ``OSError`` when the file system refuses."""
         if self.root.is_symlink():
             raise ValueError(f"MEDIA_TMP_DIR must not be a symbolic link: {self.root}")
         if self.root.exists() and not self.root.is_dir():
@@ -102,19 +121,30 @@ class TempMediaStore:
         info = self.root.lstat()
         if not stat.S_ISDIR(info.st_mode):
             raise ValueError(f"MEDIA_TMP_DIR is not a directory: {self.root}")
+        if info.st_mode & (stat.S_IWOTH | stat.S_ISVTX):
+            raise ValueError(
+                f"MEDIA_TMP_DIR must be a directory of its own, not a shared one "
+                f"(world-writable or sticky, like /tmp): {self.root}"
+            )
         if stat.S_IMODE(info.st_mode) & 0o077:
             # Keep the media of other requests private to this process's user.
             self.root.chmod(0o700)
-        return self.sweep()
+        removed = self.sweep()
+        self.prepared = True
+        return removed
 
     def check_writable(self) -> None:
         """Raise when a workspace cannot be created (readiness check)."""
-        path = Path(tempfile.mkdtemp(prefix="ready-", dir=self.root))
+        if not self.prepared:
+            self.prepare()
+        path = Path(tempfile.mkdtemp(prefix=_PROBE_PREFIX, dir=self.root))
         path.rmdir()
 
     def sweep(self, *, max_age_seconds: float | None = None) -> int:
-        """Remove entries under the root older than the maximum age that no
-        open workspace holds. ``max_age_seconds=0`` removes all of them."""
+        """Remove the store's own entries under the root that are older than
+        the maximum age and that no open workspace holds.
+        ``max_age_seconds=0`` removes all of them. Other entries are never
+        touched."""
         max_age = self.max_age_seconds if max_age_seconds is None else max_age_seconds
         now = self._clock()
         self._last_sweep = now
@@ -124,6 +154,8 @@ class TempMediaStore:
         except FileNotFoundError:
             return 0
         for entry in entries:
+            if not entry.name.startswith(_OWN_PREFIXES):
+                continue
             path = Path(entry.path)
             if path in self._active:
                 continue
@@ -148,11 +180,24 @@ class TempMediaStore:
         if self._last_sweep is None or self._clock() - self._last_sweep >= self.max_age_seconds / 2:
             self.sweep()
 
+    def _open(self) -> Path:
+        if not self.prepared:
+            self.prepare()
+        self._maybe_sweep()
+        return Path(tempfile.mkdtemp(prefix=_WORKSPACE_PREFIX, dir=self.root))
+
     @asynccontextmanager
     async def workspace(self) -> AsyncIterator[TempWorkspace]:
-        """A private directory for one request, removed when the block ends."""
-        self._maybe_sweep()
-        path = Path(tempfile.mkdtemp(prefix=_WORKSPACE_PREFIX, dir=self.root))
+        """A private directory for one request, removed when the block ends.
+        Raises :class:`MediaUnavailableError` (``media_storage_unavailable``)
+        when the storage cannot be used."""
+        try:
+            path = self._open()
+        except (OSError, ValueError) as exc:
+            logger.error("temporary media storage is unavailable error=%s: %s", _name(exc), exc)
+            raise MediaUnavailableError(
+                "temporary media storage is unavailable", code="media_storage_unavailable"
+            ) from None
         self._active.add(path)
         try:
             yield TempWorkspace(path)
@@ -162,8 +207,13 @@ class TempMediaStore:
                 logger.error("temporary media workspace could not be removed")
 
     def clear(self) -> int:
-        """Remove everything under the root that no workspace holds (shutdown)."""
+        """Remove every workspace under the root that no request holds
+        (shutdown)."""
         return self.sweep(max_age_seconds=0)
+
+
+def _name(exc: BaseException) -> str:
+    return type(exc).__name__
 
 
 def _remove(path: Path) -> bool:

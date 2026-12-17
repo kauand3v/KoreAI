@@ -1,5 +1,8 @@
 """Processing notices are versioned; consent is per tenant, principal and modality."""
 
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 
 import pytest
@@ -8,6 +11,7 @@ from pydantic import ValidationError
 from app.core.db import SQLiteDatabase
 from app.core.tenancy import InvalidTenantError
 from app.multimodal import (
+    ConsentRecord,
     ConsentRegistry,
     ConsentRequiredError,
     InMemoryConsentStore,
@@ -128,3 +132,48 @@ def test_registry_works_without_an_audit_log():
     registry = ConsentRegistry(InMemoryConsentStore())
     registry.accept(tenant_id="acme", principal_id="key:1", notice=NOTICE)
     assert registry.revoke(tenant_id="acme", principal_id="key:1", modality=Modality.AUDIO) == 1
+
+
+def test_overlapping_accept_and_revoke_are_audited_in_the_order_they_happened():
+    added = threading.Event()
+
+    class SlowStore(InMemoryConsentStore):
+        def add(self, record):
+            super().add(record)
+            added.set()
+            time.sleep(0.2)  # the accept is stored, its audit entry not written yet
+
+    registry, audit = make_registry(SlowStore())
+    accepting = threading.Thread(
+        target=lambda: registry.accept(tenant_id="acme", principal_id="key:1", notice=NOTICE)
+    )
+    accepting.start()
+    assert added.wait(5)
+    registry.revoke(tenant_id="acme", principal_id="key:1", modality=Modality.AUDIO)
+    accepting.join(5)
+    assert not registry.has_accepted(tenant_id="acme", principal_id="key:1", notice=NOTICE)
+    actions = [event.action for event in reversed(audit.list(tenant_id="acme"))]
+    assert actions == ["consent.accepted", "consent.revoked"]
+
+
+def test_the_in_memory_store_is_safe_across_threads():
+    store = InMemoryConsentStore()
+    at = datetime(2026, 12, 17, 12, 0, tzinfo=UTC)
+
+    def churn(worker: int) -> None:
+        for n in range(300):
+            store.add(
+                ConsentRecord(
+                    tenant_id="acme",
+                    principal_id="key:1",
+                    modality=Modality.AUDIO,
+                    notice_version=f"v{worker}-{n}",
+                    accepted_at=at,
+                )
+            )
+            store.remove("acme", "key:1", Modality.AUDIO)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for future in [pool.submit(churn, worker) for worker in range(8)]:
+            future.result()
+    assert store.remove("acme", "key:1", Modality.AUDIO) == 0

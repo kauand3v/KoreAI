@@ -20,6 +20,7 @@ from app.multimodal import (
     FORMATS_BY_NAME,
     MediaRejectedError,
     MediaUnavailableError,
+    ProviderFailureError,
     ProviderMisconfiguredError,
     ProviderTimeoutError,
     SpeechRouter,
@@ -195,14 +196,31 @@ def test_cancellation_frees_the_probe_slot():
     assert run(router).text == "hello"  # the next call may probe
 
 
-def test_an_adapter_bug_surfaces_and_does_not_count_as_an_outage():
+def test_an_adapter_bug_is_not_an_outage_and_is_not_retried():
     breakers = CircuitBreakers(failure_threshold=1)
     a = FakeProvider("a", [KeyError("bug"), "hello"])
-    router = SpeechRouter({"a": a}, refs("a/one"), timeout_seconds=5, breakers=breakers)
-    with pytest.raises(KeyError):
+    b = FakeProvider("b", ["never asked"])
+    router = SpeechRouter(
+        {"a": a, "b": b}, refs("a/one", "b/two"), timeout_seconds=5, breakers=breakers
+    )
+    with pytest.raises(ProviderFailureError) as err:
         run(router)
+    assert (err.value.status_code, err.value.code) == (502, "provider_error")
+    assert b.calls == []
     assert breakers.state(ModelRef.parse("a/one")) is CircuitState.CLOSED
     assert run(router).text == "hello"
+
+
+def test_an_adapter_bug_does_not_carry_the_provider_answer(caplog):
+    # e.g. a validation error that quotes the provider's response body.
+    caplog.set_level(logging.DEBUG)
+    a = FakeProvider("a", [ValueError(f"unexpected field text={SENSITIVE_TEXT!r}")])
+    router = SpeechRouter({"a": a}, refs("a/one"), timeout_seconds=5)
+    with pytest.raises(ProviderFailureError) as err:
+        run(router)
+    assert err.value.__cause__ is None and err.value.__suppress_context__
+    assert "provider=a model=one error=ValueError" in caplog.text
+    assert SENSITIVE_TEXT not in caplog.text and SENSITIVE_TEXT not in str(err.value)
 
 
 def test_logs_hold_neither_text_nor_paths(caplog):
@@ -238,5 +256,7 @@ def test_aclose_closes_every_provider_even_if_one_fails(caplog):
     a, b = Broken("a", []), FakeProvider("b", [])
     router = SpeechRouter({"a": a, "b": b}, refs("a/one", "b/two"), timeout_seconds=5)
     asyncio.run(router.aclose())
-    assert b.closed and "closing speech provider a failed" in caplog.text
+    assert b.closed
+    assert "closing speech provider failed provider=a error=RuntimeError" in caplog.text
+    assert "boom" not in caplog.text
     assert router.chain() == refs("a/one", "b/two")

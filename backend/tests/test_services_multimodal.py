@@ -74,7 +74,7 @@ def test_enabled_builds_the_runtime_and_joins_the_lifecycle(tmp_path):
     services.stop_accepting()
     assert runtime.accepting is False
     asyncio.run(services.drain(0))
-    (tmp_path / "media" / "stray").write_bytes(b"x")
+    (tmp_path / "media" / "req-stray").write_bytes(b"x")
     asyncio.run(services.close())
     assert list((tmp_path / "media").iterdir()) == []
 
@@ -124,6 +124,33 @@ def test_the_app_starts_with_the_flag_on_and_reports_readiness(tmp_path):
     app = create_app(settings(tmp_path, multimodal_enabled=True))
     with TestClient(app) as client:
         assert isinstance(app.state.multimodal, MultimodalRuntime)
+        assert app.state.multimodal.sweeping
         ready = client.get("/ready")
     assert ready.status_code == 200
     assert ready.json()["checks"]["media_storage"] == "ok"
+    assert not app.state.multimodal.sweeping
+
+
+def test_the_app_starts_without_media_storage_and_reports_it(tmp_path, monkeypatch):
+    mount = tmp_path / "mount"
+    mount.write_text("not mounted yet")
+    monkeypatch.setenv("MEDIA_TMP_DIR", str(mount / "media"))
+    app = create_app(settings(tmp_path, multimodal_enabled=True))
+    with TestClient(app) as client:
+        degraded = client.get("/ready")
+        mount.unlink()
+        mount.mkdir()  # the mount appears
+        recovered = client.get("/ready")
+    assert degraded.status_code == 200
+    assert degraded.json()["status"] == "degraded"
+    assert degraded.json()["checks"]["media_storage"] == "error"
+    assert recovered.json()["checks"]["media_storage"] == "ok"
+
+
+def test_a_shared_media_directory_stops_startup(tmp_path, monkeypatch):
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    shared.chmod(0o1777)
+    monkeypatch.setenv("MEDIA_TMP_DIR", str(shared))
+    with pytest.raises(ValueError, match="directory of its own"):
+        default_services(settings(tmp_path, multimodal_enabled=True))

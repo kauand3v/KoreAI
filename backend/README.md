@@ -958,7 +958,7 @@ same.
 | Variable | Purpose | Default |
 | --- | --- | --- |
 | `MULTIMODAL_ENABLED` | Build the multimodal foundation | `false` |
-| `MEDIA_TMP_DIR` / `MEDIA_TMP_MAX_AGE_SECONDS` | Temporary media directory (absolute, private) / age after which leftovers are swept | `/tmp/koreai-media` / `900` |
+| `MEDIA_TMP_DIR` / `MEDIA_TMP_MAX_AGE_SECONDS` | Temporary media directory (absolute, private, a directory of its own: `/tmp` itself is refused) / age after which leftover workspaces are swept | `/tmp/koreai-media` / `900` |
 | `MEDIA_MAX_ACTIVE` / `MEDIA_MAX_ACTIVE_PER_TENANT` | Media requests processed at once, in total / per tenant | `4` / `2` |
 | `AUDIO_MAX_BYTES` / `AUDIO_MIN_SECONDS` / `AUDIO_MAX_SECONDS` | Audio size and duration limits | `25000000` / `0.5` / `600` |
 | `AUDIO_FORMATS` | Accepted audio formats among `mp3`, `wav`, `ogg`, `flac`, `m4a` | all five |
