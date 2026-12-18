@@ -5,9 +5,9 @@ Authentication says who is calling and which tenant they act for
 perform there. Roles are fixed and ordered, each one adding to the previous:
 
 - ``viewer``: read runs and their traces, conversations, documents (and
-  search them), tools and approval requests.
+  search them), tools, approval requests and image attachments.
 - ``member``: viewer, plus start, cancel and resume runs, create and delete
-  conversations, upload and delete documents.
+  conversations, upload and delete documents and image attachments.
 - ``approver``: member, plus approve or reject tool calls held for approval.
 - ``admin``: approver, plus read the tenant's audit log and its token usage
   and cost.
@@ -40,6 +40,9 @@ class Permission(StrEnum):
     APPROVALS_DECIDE = "approvals:decide"
     AUDIT_READ = "audit:read"
     USAGE_READ = "usage:read"
+    #: Phase 7.2a: image attachments.
+    ATTACHMENTS_READ = "attachments:read"
+    ATTACHMENTS_WRITE = "attachments:write"
 
 
 class Role(StrEnum):
@@ -55,12 +58,14 @@ _VIEWER = frozenset(
         Permission.CONVERSATIONS_READ,
         Permission.DOCUMENTS_READ,
         Permission.TOOLS_READ,
+        Permission.ATTACHMENTS_READ,
     }
 )
 _MEMBER = _VIEWER | {
     Permission.RUNS_WRITE,
     Permission.CONVERSATIONS_WRITE,
     Permission.DOCUMENTS_WRITE,
+    Permission.ATTACHMENTS_WRITE,
 }
 _APPROVER = _MEMBER | {Permission.APPROVALS_DECIDE}
 _ADMIN = _APPROVER | {Permission.AUDIT_READ, Permission.USAGE_READ}

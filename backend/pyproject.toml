@@ -14,6 +14,7 @@ dependencies = [
     "fastapi>=0.115",
     "httpx>=0.27",
     "jsonschema>=4.23",  # validates tool arguments against their JSON Schema
+    "pillow>=13.0.0",  # decodes untrusted images: keep above the 2026 security fixes
     "prometheus-client>=0.21",  # /metrics in the Prometheus text format
     "pydantic>=2.7",
     "pydantic-settings>=2.4",

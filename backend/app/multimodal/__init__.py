@@ -21,6 +21,10 @@ and multimodal workflows), with no user-facing feature of its own:
   spooling to disk (:func:`read_upload`).
 - :mod:`.duration`: the duration read from an audio file's headers
   (:func:`probe_duration`).
+- :mod:`.images`: decoding and sanitising uploaded images (Phase 7.2a,
+  :func:`sanitize_image`).
+- :mod:`.attachments`: sanitised images kept for a limited time
+  (:class:`AttachmentService`, table ``attachments``).
 - :mod:`.consent`: versioned processing notices and recorded consent
   (:class:`ProcessingNotice`, :class:`ConsentRegistry`).
 - :mod:`.usage`: per-minute usage and cost of media processing
@@ -31,9 +35,18 @@ and multimodal workflows), with no user-facing feature of its own:
 Media content is never stored in the database, logged or cached. With
 ``MULTIMODAL_ENABLED`` off (the default) nothing here is built. The audio
 routes of Phase 7.1 (:mod:`app.api.routes.audio`) are mounted only when
-``VOICE_ENABLED`` is on too.
+``VOICE_ENABLED`` is on too, and the attachment routes of Phase 7.2a
+(:mod:`app.api.routes.attachments`) only when ``ATTACHMENTS_ENABLED`` is.
 """
 
+from .attachments import (
+    AttachmentFiles,
+    AttachmentNotFoundError,
+    AttachmentQuotaError,
+    AttachmentRecord,
+    AttachmentRegistry,
+    AttachmentService,
+)
 from .config import MultimodalSettings
 from .consent import (
     ConsentRecord,
@@ -64,7 +77,13 @@ from .errors import (
     install_error_handler,
 )
 from .formats import FORMATS, FORMATS_BY_NAME, MediaFormat, Modality, detect_format, formats_for
-from .runtime import MediaSlots, MultimodalRuntime, build_multimodal_runtime
+from .images import ImageLimits, SanitizedImage, sanitize_image
+from .runtime import (
+    MediaSlots,
+    MultimodalRuntime,
+    build_attachment_service,
+    build_multimodal_runtime,
+)
 from .speech import SpeechRouter, SpeechToTextProvider, Transcript, TranscriptionRequest
 from .tempfiles import TempMediaStore, TempWorkspace
 from .usage import (
@@ -79,6 +98,12 @@ from .usage import (
 from .validation import MediaDescriptor, MediaLimits, check_duration, identify, read_limited
 
 __all__ = [
+    "AttachmentFiles",
+    "AttachmentNotFoundError",
+    "AttachmentQuotaError",
+    "AttachmentRecord",
+    "AttachmentRegistry",
+    "AttachmentService",
     "FORMATS",
     "FORMATS_BY_NAME",
     "ClientDisconnectedError",
@@ -86,6 +111,7 @@ __all__ = [
     "ConsentRegistry",
     "ConsentRequiredError",
     "ConsentStore",
+    "ImageLimits",
     "InMemoryConsentStore",
     "InMemoryMediaUsageStore",
     "MediaBusyError",
@@ -114,6 +140,7 @@ __all__ = [
     "ProviderMisconfiguredError",
     "ProviderTimeoutError",
     "SQLiteConsentStore",
+    "SanitizedImage",
     "SQLiteMediaUsageStore",
     "SpeechRouter",
     "SpeechToTextProvider",
@@ -124,6 +151,7 @@ __all__ = [
     "TranscriptionRequest",
     "UnsupportedMediaTypeError",
     "UploadTimeoutError",
+    "build_attachment_service",
     "build_multimodal_runtime",
     "check_duration",
     "detect_format",
@@ -131,4 +159,5 @@ __all__ = [
     "identify",
     "install_error_handler",
     "read_limited",
+    "sanitize_image",
 ]

@@ -632,15 +632,15 @@ Every API key has one of four roles; each includes the one before it:
 
 | Role | May |
 | --- | --- |
-| `viewer` | read runs and traces, conversations, documents and search, tools and approvals |
-| `member` (default) | also start, cancel and resume runs, create and delete conversations, upload and delete documents |
+| `viewer` | read runs and traces, conversations, documents and search, tools and approvals, image attachments |
+| `member` (default) | also start, cancel and resume runs, create and delete conversations, upload and delete documents and image attachments |
 | `approver` | also approve and reject tool calls |
 | `admin` | also read the audit log and usage and cost |
 
 Every route declares the permission it needs (`runs:read`, `runs:write`,
 `conversations:read`, `conversations:write`, `documents:read`,
 `documents:write`, `tools:read`, `approvals:decide`, `audit:read`,
-`usage:read`); `tests/test_rbac_api.py` checks that no route lacks one. A
+`usage:read`, `attachments:read`, `attachments:write`); `tests/test_rbac_api.py` checks that no route lacks one. A
 key without the permission gets `403` ("the viewer role does not allow
 runs:write"), and the refusal is audited (`access.denied`) and counted
 (`koreai_auth_failures_total{reason="forbidden"}`). Keys created before
@@ -760,7 +760,9 @@ An append-only record of security-relevant actions, in SQLite (table
 `document.uploaded`, `document.deleted`, `conversation.created`,
 `conversation.deleted`, `api_key.created`, `api_key.revoked`, and with
 the multimodal flags `consent.accepted`, `consent.revoked`,
-`media.temp_swept`, `audio.transcribed`, `audio.rejected`. Each event has
+`media.temp_swept`, `audio.transcribed`, `audio.rejected`,
+`attachment.uploaded`, `attachment.rejected`, `attachment.deleted`,
+`attachment.expired`. Each event has
 the time, tenant, actor (`key:<id>`, `shared-key`, `agent:<name>`,
 `slack:<user>`, `cli`, or `anonymous` for a request without a known key),
 outcome, target, request id and a few details.
@@ -1018,6 +1020,42 @@ recorded per minute in `media_usage`. Errors answer
 `tests/test_audio_api.py`, `tests/multimodal/test_upload.py`,
 `tests/multimodal/test_duration.py` and
 `tests/multimodal/test_openai_speech.py`.
+
+## Image attachments (Phase 7.2a, `/api/v1/attachments`)
+
+Upload images, kept sanitised for a limited time. Off by default: with
+`ATTACHMENTS_ENABLED=true` (needs `MULTIMODAL_ENABLED`) the backend mounts
+the routes below and purges expired attachments every hour. Nothing is sent
+to a model yet (Phase 7.2b).
+
+| Variable | Purpose | Default |
+| --- | --- | --- |
+| `ATTACHMENTS_ENABLED` | Mount the attachment routes | `false` |
+| `IMAGE_MAX_BYTES` / `IMAGE_MAX_PIXELS` / `IMAGE_MAX_SIDE` | Upload size, decoded pixels, longest stored side | `5000000` / `24000000` / `1568` |
+| `IMAGE_FORMATS` | Accepted formats among `png`, `jpeg`, `webp`, `gif` | all four |
+| `ATTACHMENTS_DIR` | Directory of the stored images (absolute, private) | `attachments` next to `SQLITE_PATH` |
+| `ATTACHMENTS_RETENTION_DAYS` / `ATTACHMENTS_MAX_PER_TENANT` | Days kept / attachments a tenant may keep | `7` / `1000` |
+
+| Route | Permission | Purpose |
+| --- | --- | --- |
+| `POST /api/v1/attachments` | `attachments:write` | `multipart/form-data` with one image in `file` |
+| `GET /api/v1/attachments` | `attachments:read` | The tenant's attachments |
+| `GET /api/v1/attachments/{id}` | `attachments:read` | Metadata |
+| `GET /api/v1/attachments/{id}/content` | `attachments:read` | The stored image |
+| `DELETE /api/v1/attachments/{id}` | `attachments:write` | Delete it now |
+
+```bash
+curl -X POST localhost:8000/api/v1/attachments -H "X-API-Key: $KEY" -F file=@photo.jpg
+```
+
+Each image is decoded by the matching decoder only (PNG, JPEG, WebP, GIF),
+checked against the pixel limit, stripped of all metadata (EXIF and GPS
+included), reduced to 1,568 px on its longest side and encoded again; the
+upload itself is never stored. Another tenant's attachment answers `404`.
+Details, retention and error codes are in
+[docs/multimodal.md](../docs/multimodal.md). Tests:
+`tests/test_attachments_api.py`, `tests/multimodal/test_images.py` and
+`tests/multimodal/test_attachments.py`.
 
 ## `GET /health`
 

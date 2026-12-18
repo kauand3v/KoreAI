@@ -29,6 +29,8 @@ import asyncio
 import logging
 from collections.abc import AsyncIterator, Iterator, Mapping
 from contextlib import asynccontextmanager, contextmanager
+from datetime import timedelta
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from app.core.db import SQLiteDatabase
@@ -36,6 +38,7 @@ from app.core.llm.circuit import CircuitBreakers
 from app.security.audit import AuditLog
 from app.security.tenants import TenantPermissions
 
+from .attachments import AttachmentFiles, AttachmentRegistry, AttachmentService
 from .config import MultimodalSettings
 from .consent import ConsentRegistry, InMemoryConsentStore, ProcessingNotice, SQLiteConsentStore
 from .errors import MediaBusyError, MediaUnavailableError, ModalityNotAllowedError
@@ -108,6 +111,7 @@ class MultimodalRuntime:
         speech: SpeechRouter | None = None,
         tenant_permissions: TenantPermissions | None = None,
         guardian: GuardianAgent | None = None,
+        attachments: AttachmentService | None = None,
     ):
         self.settings = settings
         self.temp = temp
@@ -121,6 +125,12 @@ class MultimodalRuntime:
         #: What callers accept before audio goes to the speech provider;
         #: ``None`` without a speech model.
         self.audio_notice = audio_notice(settings)
+        #: Image attachments (Phase 7.2a), when ATTACHMENTS_ENABLED is on.
+        self.attachments = attachments
+        #: How often expired attachments are purged (see :meth:`start`).
+        self.purge_interval_seconds = 3600.0
+        self._purger: asyncio.Task[None] | None = None
+        self._purge_round: asyncio.Future[int] | None = None
         self.slots = MediaSlots(settings.max_active, settings.max_active_per_tenant)
         #: False from a shutdown signal on: new media work is refused (503).
         self.accepting = True
@@ -137,10 +147,9 @@ class MultimodalRuntime:
         return self.tenant_permissions.allows_modality(tenant_id, modality.value)
 
     @asynccontextmanager
-    async def processing(
-        self, tenant_id: str | None, modality: Modality
-    ) -> AsyncIterator[TempWorkspace]:
-        """Admit one media request and give it a private temporary workspace."""
+    async def admitted(self, tenant_id: str | None, modality: Modality) -> AsyncIterator[None]:
+        """Admit one media request: not shutting down, the tenant may use
+        ``modality``, and a processing slot is free (held until the block ends)."""
         if not self.accepting:
             raise MediaUnavailableError(
                 "the server is shutting down and does not accept new media", code="shutting_down"
@@ -150,13 +159,20 @@ class MultimodalRuntime:
         with self.slots.acquire(tenant_id):
             self._idle.clear()
             try:
-                async with self.temp.workspace() as workspace:
-                    yield workspace
+                yield
             finally:
                 if self.slots.active <= 1:
                     # This request is the last one in progress (the slot is
                     # released right after this block).
                     self._idle.set()
+
+    @asynccontextmanager
+    async def processing(
+        self, tenant_id: str | None, modality: Modality
+    ) -> AsyncIterator[TempWorkspace]:
+        """Admit one media request and give it a private temporary workspace."""
+        async with self.admitted(tenant_id, modality), self.temp.workspace() as workspace:
+            yield workspace
 
     @property
     def sweeping(self) -> bool:
@@ -169,6 +185,21 @@ class MultimodalRuntime:
         Called by the app at startup (it needs a running event loop)."""
         if self._sweeper is None or self._sweeper.done():
             self._sweeper = asyncio.create_task(self._sweep_periodically(), name="media-temp-sweep")
+        if self.attachments is not None and (self._purger is None or self._purger.done()):
+            # Purges at once (what expired while the server was down), then
+            # every purge_interval_seconds.
+            self._purger = asyncio.create_task(
+                self._purge_periodically(self.attachments), name="attachment-purge"
+            )
+
+    async def _purge_periodically(self, attachments: AttachmentService) -> None:
+        while True:
+            # Like the sweep: the purge runs in a thread that cancelling this
+            # task cannot stop, so aclose() waits for the round in progress.
+            self._purge_round = asyncio.ensure_future(asyncio.to_thread(attachments.purge))
+            self._purge_round.add_done_callback(_report_purge_failure)
+            await asyncio.wait([self._purge_round])
+            await asyncio.sleep(self.purge_interval_seconds)
 
     async def _sweep_periodically(self) -> None:
         while True:
@@ -203,6 +234,11 @@ class MultimodalRuntime:
         await asyncio.to_thread(self.temp.check_writable)
 
     async def aclose(self) -> None:
+        if self._purger is not None:
+            self._purger.cancel()
+            await asyncio.wait([self._purger])
+        if self._purge_round is not None and not self._purge_round.done():
+            await asyncio.wait([self._purge_round])
         if self._sweeper is not None:
             self._sweeper.cancel()
             await asyncio.wait([self._sweeper])
@@ -250,6 +286,42 @@ def audio_notice(settings: MultimodalSettings) -> ProcessingNotice | None:
         providers=tuple(str(ref) for ref in chain),
         region=settings.stt_region,
         text=text,
+    )
+
+
+def _report_purge_failure(round_: asyncio.Future[int]) -> None:
+    # The next round (an interval later) tries again.
+    if round_.cancelled():
+        return
+    exc = round_.exception()
+    if exc is not None:
+        logger.error("attachment purge failed error=%s", type(exc).__name__)
+
+
+def build_attachment_service(
+    settings: MultimodalSettings,
+    db: SQLiteDatabase,
+    *,
+    default_dir: str | Path,
+    audit: AuditLog | None = None,
+) -> AttachmentService:
+    """The attachment service of ``ATTACHMENTS_ENABLED``, its directory
+    prepared (``ATTACHMENTS_DIR``, else ``default_dir``). A directory that
+    must not be used, or cannot be created, stops startup."""
+
+    def on_purge(count: int) -> None:
+        if audit is not None:
+            audit.record("attachment.expired", actor=SYSTEM_ACTOR, details={"count": count})
+
+    files = AttachmentFiles(settings.attachments_dir or default_dir)
+    files.prepare()
+    return AttachmentService(
+        AttachmentRegistry(db),
+        files,
+        limits=settings.image_limits(),
+        retention=timedelta(days=settings.attachments_retention_days),
+        max_per_tenant=settings.attachments_max_per_tenant,
+        on_purge=on_purge,
     )
 
 

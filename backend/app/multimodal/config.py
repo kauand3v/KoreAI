@@ -31,6 +31,22 @@ Read only when ``MULTIMODAL_ENABLED=true`` (a core setting, off by default).
   (none by default). Changing it changes the notice version, so callers
   accept it again.
 
+Image attachments (Phase 7.2a, with ``ATTACHMENTS_ENABLED``):
+
+- ``IMAGE_MAX_BYTES``: largest image upload (default ``5000000``).
+- ``IMAGE_MAX_PIXELS``: most pixels an image may decode to (default
+  ``24000000``; a JPEG is measured after decoding at a reduced scale).
+- ``IMAGE_MAX_SIDE``: longest side of the stored image, in pixels (default
+  ``1568``; larger images are reduced, never enlarged).
+- ``IMAGE_FORMATS``: accepted image formats among ``png``, ``jpeg``,
+  ``webp`` and ``gif`` (default: all four).
+- ``ATTACHMENTS_DIR``: absolute directory of the stored images (default:
+  ``attachments`` next to ``SQLITE_PATH``, so ``/data/attachments`` in the
+  production stack).
+- ``ATTACHMENTS_RETENTION_DAYS``: days an attachment is kept (default ``7``).
+- ``ATTACHMENTS_MAX_PER_TENANT``: attachments a tenant may keep at once
+  (default ``1000``).
+
 The speech-to-text adapter of Phase 7.1 is OpenAI's (``openai/<model>``, with
 ``OPENAI_API_KEY``); a model of another provider is refused at startup.
 """
@@ -46,9 +62,11 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from app.core.llm.types import ModelRef
 
 from .formats import Modality, formats_for
+from .images import ImageLimits
 from .validation import MediaLimits
 
 AUDIO_FORMAT_NAMES = tuple(fmt.name for fmt in formats_for(Modality.AUDIO))
+IMAGE_FORMAT_NAMES = tuple(fmt.name for fmt in formats_for(Modality.IMAGE))
 
 
 def _split(value: object) -> object:
@@ -73,8 +91,16 @@ class MultimodalSettings(BaseModel):
     openai_stt_base_url: str | None = Field(default=None, max_length=500)
     audio_notice_extra: str | None = Field(default=None, max_length=4000)
     upload_timeout_seconds: float = Field(default=120.0, gt=0, le=3600)
+    image_max_bytes: int = Field(default=5_000_000, ge=1, le=50_000_000)
+    # Pillow refuses more than about 89 million pixels by itself.
+    image_max_pixels: int = Field(default=24_000_000, ge=1, le=89_000_000)
+    image_max_side: int = Field(default=1568, ge=64, le=8000)
+    image_formats: tuple[str, ...] = IMAGE_FORMAT_NAMES
+    attachments_dir: str | None = Field(default=None, max_length=500)
+    attachments_retention_days: float = Field(default=7.0, gt=0, le=365)
+    attachments_max_per_tenant: int = Field(default=1000, ge=1, le=1_000_000)
 
-    @field_validator("audio_formats", mode="before")
+    @field_validator("audio_formats", "image_formats", mode="before")
     @classmethod
     def _formats(cls, value: object) -> object:
         return _split(value)
@@ -104,6 +130,14 @@ class MultimodalSettings(BaseModel):
                 f"AUDIO_FORMATS names unknown formats: {', '.join(unknown)} "
                 f"(available: {', '.join(AUDIO_FORMAT_NAMES)})"
             )
+        if not self.image_formats:
+            raise ValueError("IMAGE_FORMATS must name at least one format")
+        unknown_images = sorted(set(self.image_formats) - set(IMAGE_FORMAT_NAMES))
+        if unknown_images:
+            raise ValueError(
+                f"IMAGE_FORMATS names unknown formats: {', '.join(unknown_images)} "
+                f"(available: {', '.join(IMAGE_FORMAT_NAMES)})"
+            )
         if self.audio_min_seconds >= self.audio_max_seconds:
             raise ValueError("AUDIO_MIN_SECONDS must be below AUDIO_MAX_SECONDS")
         if self.stt_fallback_models and self.stt_model is None:
@@ -120,6 +154,17 @@ class MultimodalSettings(BaseModel):
             max_bytes=self.audio_max_bytes,
             min_seconds=self.audio_min_seconds,
             max_seconds=self.audio_max_seconds,
+        )
+
+    def image_limits(self) -> ImageLimits:
+        return ImageLimits(
+            media=MediaLimits(
+                modality=Modality.IMAGE,
+                formats=frozenset(self.image_formats),
+                max_bytes=self.image_max_bytes,
+            ),
+            max_pixels=self.image_max_pixels,
+            max_side=self.image_max_side,
         )
 
     def speech_chain(self) -> list[ModelRef]:
@@ -146,6 +191,13 @@ class MultimodalSettings(BaseModel):
             "openai_stt_base_url": "OPENAI_STT_BASE_URL",
             "audio_notice_extra": "AUDIO_NOTICE_EXTRA",
             "upload_timeout_seconds": "MEDIA_UPLOAD_TIMEOUT_SECONDS",
+            "image_max_bytes": "IMAGE_MAX_BYTES",
+            "image_max_pixels": "IMAGE_MAX_PIXELS",
+            "image_max_side": "IMAGE_MAX_SIDE",
+            "image_formats": "IMAGE_FORMATS",
+            "attachments_dir": "ATTACHMENTS_DIR",
+            "attachments_retention_days": "ATTACHMENTS_RETENTION_DAYS",
+            "attachments_max_per_tenant": "ATTACHMENTS_MAX_PER_TENANT",
         }
         values: dict[str, object] = {
             field: value for field, key in keys.items() if (value := env.get(key, "").strip())

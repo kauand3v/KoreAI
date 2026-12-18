@@ -8,11 +8,22 @@ import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from fastapi import FastAPI
 
 from app.api.router import api_router
-from app.api.routes import audio, audit, conversations, knowledge, runs, slack, tools, usage
+from app.api.routes import (
+    attachments,
+    audio,
+    audit,
+    conversations,
+    knowledge,
+    runs,
+    slack,
+    tools,
+    usage,
+)
 from app.api.routes import metrics as metrics_routes
 from app.core.config import Settings, get_settings
 from app.core.lifecycle import ReadinessCheck, stop_accepting_on_signal
@@ -86,7 +97,11 @@ def default_services(settings: Settings, metrics: Metrics | None = None) -> Serv
     )
     from app.knowledge import DocumentStore, KnowledgeSettings, QdrantVectorStore
     from app.memory import MemorySettings, SQLiteRunStore
-    from app.multimodal import MultimodalSettings, build_multimodal_runtime
+    from app.multimodal import (
+        MultimodalSettings,
+        build_attachment_service,
+        build_multimodal_runtime,
+    )
     from app.multimodal.providers import build_speech_providers
     from app.observability.usage import SQLiteUsageStore
     from app.orchestration import OrchestrationSettings, build_orchestrator
@@ -251,6 +266,13 @@ def default_services(settings: Settings, metrics: Metrics | None = None) -> Serv
             else None,
             guardian=guardian,
         )
+        if settings.attachments_enabled:
+            multimodal.attachments = build_attachment_service(
+                mm_settings,
+                db,
+                default_dir=Path(settings.sqlite_path).resolve().parent / "attachments",
+                audit=audit_log,
+            )
 
     slack = None
     if slack_client is not None and (slack_settings.events_enabled or notifier is not None):
@@ -426,6 +448,8 @@ def create_app(
         install_error_handler(app)
     if settings.voice_enabled:
         app.include_router(audio.router)
+    if settings.attachments_enabled:
+        app.include_router(attachments.router)
     return app
 
 
