@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from fastapi import FastAPI
 
 from app.api.router import api_router
-from app.api.routes import audit, conversations, knowledge, runs, slack, tools, usage
+from app.api.routes import audio, audit, conversations, knowledge, runs, slack, tools, usage
 from app.api.routes import metrics as metrics_routes
 from app.core.config import Settings, get_settings
 from app.core.lifecycle import ReadinessCheck, stop_accepting_on_signal
@@ -59,7 +59,8 @@ class Services:
     stop_accepting: Callable[[], None] | None = None
     #: Dependencies checked by GET /ready, by name.
     checks: dict[str, ReadinessCheck] = field(default_factory=dict)
-    #: Present when MULTIMODAL_ENABLED is on (Phase 7.0 foundation).
+    #: Present when MULTIMODAL_ENABLED is on (Phase 7.0 foundation; serves the
+    #: audio routes of Phase 7.1 when VOICE_ENABLED is on too).
     multimodal: MultimodalRuntime | None = None
 
 
@@ -86,6 +87,7 @@ def default_services(settings: Settings, metrics: Metrics | None = None) -> Serv
     from app.knowledge import DocumentStore, KnowledgeSettings, QdrantVectorStore
     from app.memory import MemorySettings, SQLiteRunStore
     from app.multimodal import MultimodalSettings, build_multimodal_runtime
+    from app.multimodal.providers import build_speech_providers
     from app.observability.usage import SQLiteUsageStore
     from app.orchestration import OrchestrationSettings, build_orchestrator
     from app.security import SandboxSettings, SQLiteAuditStore
@@ -231,17 +233,23 @@ def default_services(settings: Settings, metrics: Metrics | None = None) -> Serv
 
     multimodal = None
     if settings.multimodal_enabled:
+        mm_settings = MultimodalSettings.from_env()
+        if settings.voice_enabled and not mm_settings.speech_chain():
+            raise ValueError("VOICE_ENABLED requires STT_MODEL (e.g. openai/gpt-transcribe)")
         # Speech models get their own breakers, with the chat models' thresholds.
+        # Transcripts go through the same Guardian checks as model output.
         multimodal = build_multimodal_runtime(
-            MultimodalSettings.from_env(),
+            mm_settings,
             db=db,
             audit=audit_log,
             tenant_permissions=tenant_permissions,
+            speech_providers=build_speech_providers(llm_settings, mm_settings),
             breakers=CircuitBreakers(
                 llm_settings.circuit_failures, llm_settings.circuit_cooldown_seconds
             )
             if llm_settings.circuit_failures > 0
             else None,
+            guardian=guardian,
         )
 
     slack = None
@@ -414,9 +422,10 @@ def create_app(
     if settings.tools_enabled:
         app.include_router(tools.router)
     if settings.multimodal_enabled:
-        # Phase 7.0 adds no route; media errors answer with their code once
-        # routes raise them.
+        # Media errors answer {"detail", "code"} with their own status.
         install_error_handler(app)
+    if settings.voice_enabled:
+        app.include_router(audio.router)
     return app
 
 

@@ -20,9 +20,19 @@ Read only when ``MULTIMODAL_ENABLED=true`` (a core setting, off by default).
   models tried next. ``STT_TIMEOUT_SECONDS``: time limit per attempt
   (``120``). ``STT_REGION``: where the provider processes audio, as shown in
   the processing notice (none: the provider's default).
+- ``OPENAI_STT_BASE_URL`` (Phase 7.1): base URL of the OpenAI speech API, for
+  instance a regional domain when the OpenAI project has data residency
+  (default: ``OPENAI_BASE_URL``).
+- ``MEDIA_UPLOAD_TIMEOUT_SECONDS`` (Phase 7.1): time allowed to receive an
+  upload once its request holds a processing slot (default ``120``), so a
+  slow client cannot hold a slot indefinitely.
+- ``AUDIO_NOTICE_EXTRA`` (Phase 7.1): text added to the audio processing
+  notice, such as the provider's retention terms as agreed in your contract
+  (none by default). Changing it changes the notice version, so callers
+  accept it again.
 
-No speech-to-text adapter ships with Phase 7.0, so ``STT_MODEL`` is refused
-at startup until the voice stage adds one.
+The speech-to-text adapter of Phase 7.1 is OpenAI's (``openai/<model>``, with
+``OPENAI_API_KEY``); a model of another provider is refused at startup.
 """
 
 from __future__ import annotations
@@ -60,6 +70,9 @@ class MultimodalSettings(BaseModel):
     stt_fallback_models: tuple[ModelRef, ...] = ()
     stt_timeout_seconds: float = Field(default=120.0, gt=0, le=600)
     stt_region: str | None = Field(default=None, max_length=64)
+    openai_stt_base_url: str | None = Field(default=None, max_length=500)
+    audio_notice_extra: str | None = Field(default=None, max_length=4000)
+    upload_timeout_seconds: float = Field(default=120.0, gt=0, le=3600)
 
     @field_validator("audio_formats", mode="before")
     @classmethod
@@ -130,6 +143,9 @@ class MultimodalSettings(BaseModel):
             "stt_fallback_models": "STT_FALLBACK_MODELS",
             "stt_timeout_seconds": "STT_TIMEOUT_SECONDS",
             "stt_region": "STT_REGION",
+            "openai_stt_base_url": "OPENAI_STT_BASE_URL",
+            "audio_notice_extra": "AUDIO_NOTICE_EXTRA",
+            "upload_timeout_seconds": "MEDIA_UPLOAD_TIMEOUT_SECONDS",
         }
         values: dict[str, object] = {
             field: value for field, key in keys.items() if (value := env.get(key, "").strip())

@@ -758,7 +758,9 @@ An append-only record of security-relevant actions, in SQLite (table
 `run.cancelled`, `run.resumed`, `run.limit_exceeded`,
 `tool.called`, `approval.approved`, `approval.rejected`,
 `document.uploaded`, `document.deleted`, `conversation.created`,
-`conversation.deleted`, `api_key.created`, `api_key.revoked`. Each event has
+`conversation.deleted`, `api_key.created`, `api_key.revoked`, and with
+the multimodal flags `consent.accepted`, `consent.revoked`,
+`media.temp_swept`, `audio.transcribed`, `audio.rejected`. Each event has
 the time, tenant, actor (`key:<id>`, `shared-key`, `agent:<name>`,
 `slack:<user>`, `cli`, or `anonymous` for a request without a known key),
 outcome, target, request id and a few details.
@@ -965,12 +967,57 @@ same.
 | `STT_MODEL` / `STT_FALLBACK_MODELS` / `STT_TIMEOUT_SECONDS` / `STT_REGION` | Speech-to-text chain, time limit per attempt, processing region shown in the notice | none / none / `120` / none |
 | `MEDIA_PRICES` | Prices per minute: `{"openai/gpt-transcribe": {"per_minute": 0.0045}}` | none |
 
-No speech-to-text adapter ships with Phase 7.0, so `STT_MODEL` stops the
-backend at startup until the voice stage adds one. Temporary storage and
-cleanup, error codes, consent and the data kept are described in
-[docs/multimodal.md](../docs/multimodal.md). Tests: `tests/multimodal/`,
-`tests/security/test_tenant_modalities.py` and
+Phase 7.1 adds the OpenAI speech-to-text adapter (`openai/<model>`, with
+`OPENAI_API_KEY`); a model of another provider stops the backend at
+startup. Temporary storage and cleanup, error codes, consent and the data
+kept are described in [docs/multimodal.md](../docs/multimodal.md). Tests:
+`tests/multimodal/`, `tests/security/test_tenant_modalities.py` and
 `tests/test_services_multimodal.py`.
+
+## Voice: audio transcription (Phase 7.1, `/api/v1/audio`)
+
+Upload a recorded audio file, get its transcription back in the response.
+No streaming and no real-time voice. Off by default: with
+`VOICE_ENABLED=true` (needs `MULTIMODAL_ENABLED` and `STT_MODEL`) the
+backend mounts the routes below; without it they do not exist.
+
+| Variable | Purpose | Default |
+| --- | --- | --- |
+| `VOICE_ENABLED` | Mount the audio routes | `false` |
+| `STT_MODEL` | `openai/gpt-transcribe`, `openai/whisper-1`, `openai/gpt-4o-transcribe` or `openai/gpt-4o-mini-transcribe` (with `OPENAI_API_KEY`) | none |
+| `OPENAI_STT_BASE_URL` | Base URL of the OpenAI speech API (e.g. a data-residency domain) | `OPENAI_BASE_URL` |
+| `MEDIA_UPLOAD_TIMEOUT_SECONDS` | Time to receive an upload once it holds a processing slot | `120` |
+| `AUDIO_NOTICE_EXTRA` | Text added to the processing notice (e.g. the provider retention terms of your contract) | none |
+
+| Route | Permission | Purpose |
+| --- | --- | --- |
+| `GET /api/v1/audio/notice` | `runs:read` | Processing notice, its version, and whether this key accepted it |
+| `POST /api/v1/audio/consent` | `runs:write` | Accept the notice: `{"notice_version": "..."}` |
+| `DELETE /api/v1/audio/consent` | `runs:write` | Withdraw the acceptance |
+| `POST /api/v1/audio/transcriptions` | `runs:write` | `multipart/form-data`: `file` (mp3, wav, ogg, flac, m4a) and optional `language` |
+| `GET /api/v1/audio/usage` | `usage:read` | Transcription minutes and cost for the tenant |
+
+```bash
+VERSION=$(curl -s localhost:8000/api/v1/audio/notice -H "X-API-Key: $KEY" | jq -r .version)
+curl -X POST localhost:8000/api/v1/audio/consent -H "X-API-Key: $KEY" \
+  -H "Content-Type: application/json" -d "{\"notice_version\": \"$VERSION\"}"
+curl -X POST localhost:8000/api/v1/audio/transcriptions -H "X-API-Key: $KEY" \
+  -F file=@meeting.mp3 -F language=pt
+```
+
+The answer holds `text`, `language`, `duration_seconds`, `provider`,
+`model`, `notice_version`, `format` and `size_bytes`. The audio is held in
+memory and in a private temporary workspace until the request ends; the
+transcript is only returned (no database row, no log, no cache, no run).
+The text goes through the Guardian's credential and blocked-pattern checks
+first (`422 transcript_rejected` withholds it). Audit actions
+`audio.transcribed` and `audio.rejected` hold metadata only; usage is
+recorded per minute in `media_usage`. Errors answer
+`{"detail", "code"}`; the codes, limits and retention are in
+[docs/multimodal.md](../docs/multimodal.md). Tests:
+`tests/test_audio_api.py`, `tests/multimodal/test_upload.py`,
+`tests/multimodal/test_duration.py` and
+`tests/multimodal/test_openai_speech.py`.
 
 ## `GET /health`
 

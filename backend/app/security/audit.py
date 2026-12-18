@@ -39,6 +39,12 @@ Recorded actions:
 ``consent.revoked``        a caller withdrew consent for a modality
 ``media.temp_swept``       leftover temporary media files were removed
                            (actor ``system``; details: how many)
+``audio.transcribed``      an audio file went to the speech provider
+                           (Phase 7.1; success or failure; details: size,
+                           format, seconds, provider, model, error code;
+                           never the audio or the text)
+``audio.rejected``         an audio upload was refused before reaching the
+                           provider (details: the error code)
 =========================  ==================================================
 
 Recording never raises: if the database write fails, the event is still in

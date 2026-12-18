@@ -13,6 +13,9 @@ other KoreAI error already carries, so existing clients keep working, and
 code                               status  meaning
 =================================  ======  ===========================================
 ``media_empty``                    422     the upload has no content
+``malformed_upload``               422     the multipart body cannot be read, or a
+                                           field is missing, repeated or unknown
+``invalid_language``               422     the language hint is not a language code
 ``media_too_large``                413     larger than the size limit
 ``unsupported_media_type``         415     format not recognised or not accepted here,
                                            or the declared type or extension disagrees
@@ -22,7 +25,10 @@ code                               status  meaning
 ``duration_too_long``              422     longer than the maximum duration
 ``media_unprocessable``            422     the provider could not process the content
 ``no_speech_detected``             422     the transcription came back empty
+``transcript_rejected``            422     the transcription was withheld by the
+                                           Guardian's rules (the text is not returned)
 ``modality_not_allowed``           403     the tenant may not use this modality
+``notice_outdated``                409     the accepted notice is not the current one
 ``consent_required``               428     the caller has not accepted the current
                                            processing notice
 ``too_many_media_requests``        429     the concurrency limit is reached
@@ -31,6 +37,9 @@ code                               status  meaning
 ``media_unavailable``              503     shutting down, or no provider could answer
 ``media_storage_unavailable``      503     temporary media storage cannot be used
 ``provider_timeout``               504     the provider did not answer in time
+``upload_timeout``                 408     the upload did not arrive in time
+``client_disconnected``            499     the client left before the answer (logged
+                                           only: nobody receives it)
 =================================  ======  ===========================================
 """
 
@@ -96,6 +105,27 @@ class ModalityNotAllowedError(MediaError):
     default_code = "modality_not_allowed"
 
 
+class NoSpeechError(MediaRejectedError):
+    """The provider answered with an empty transcript (it still bills the audio)."""
+
+    default_code = "no_speech_detected"
+
+    def __init__(self, message: str, *, provider: str, model: str):
+        super().__init__(message)
+        self.provider = provider
+        self.model = model
+
+
+class TranscriptRejectedError(MediaRejectedError):
+    """The Guardian found a blocked pattern or a credential in the transcript."""
+
+    default_code = "transcript_rejected"
+
+    def __init__(self, message: str, *, rules: tuple[str, ...]):
+        super().__init__(message)
+        self.rules = rules
+
+
 class ConsentRequiredError(MediaError):
     status_code = 428
     default_code = "consent_required"
@@ -103,6 +133,13 @@ class ConsentRequiredError(MediaError):
     def __init__(self, message: str, *, notice_version: str):
         super().__init__(message)
         self.notice_version = notice_version
+
+
+class NoticeOutdatedError(ConsentRequiredError):
+    """Consent was given for a notice that is no longer the current one."""
+
+    status_code = 409
+    default_code = "notice_outdated"
 
 
 class MediaBusyError(MediaError):
@@ -130,6 +167,21 @@ class MediaUnavailableError(MediaError):
 class ProviderTimeoutError(MediaError):
     status_code = 504
     default_code = "provider_timeout"
+
+
+class UploadTimeoutError(MediaError):
+    """The upload was not received within ``MEDIA_UPLOAD_TIMEOUT_SECONDS``."""
+
+    status_code = 408
+    default_code = "upload_timeout"
+
+
+class ClientDisconnectedError(MediaError):
+    """The client closed the connection before the answer; the work in
+    progress was cancelled. The response is never delivered."""
+
+    status_code = 499
+    default_code = "client_disconnected"
 
 
 async def media_error_handler(request: Request, exc: Exception) -> JSONResponse:

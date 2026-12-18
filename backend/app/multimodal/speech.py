@@ -1,12 +1,12 @@
 """Speech-to-text behind a provider-neutral interface.
 
-Consumers (the planned transcription endpoint) only see
-:class:`SpeechRouter` and :class:`Transcript`. A provider adapter implements
-:class:`SpeechToTextProvider` and raises the provider errors of the LLM
-layer (:mod:`app.core.llm.errors`), so outages, rate limits, rejected
-credentials and invalid requests mean the same thing for speech as for
-chat. No adapter ships in Phase 7.0: the first one (OpenAI) comes with the
-voice stage, after its approval.
+Consumers (the transcription endpoint, :mod:`app.api.routes.audio`) only
+see :class:`SpeechRouter` and :class:`Transcript`. A provider adapter
+implements :class:`SpeechToTextProvider` and raises the provider errors of
+the LLM layer (:mod:`app.core.llm.errors`), so outages, rate limits,
+rejected credentials and invalid requests mean the same thing for speech as
+for chat. The adapters live in :mod:`app.multimodal.providers` (OpenAI since
+Phase 7.1).
 
 The router tries the models of ``STT_MODEL`` and ``STT_FALLBACK_MODELS`` in
 order, each with ``STT_TIMEOUT_SECONDS``, behind a circuit breaker per model
@@ -43,6 +43,7 @@ from app.core.llm.types import ModelRef
 from .errors import (
     MediaRejectedError,
     MediaUnavailableError,
+    NoSpeechError,
     ProviderFailureError,
     ProviderMisconfiguredError,
     ProviderTimeoutError,
@@ -198,8 +199,10 @@ class SpeechRouter:
             if self.breakers is not None:
                 self.breakers.success(ref, ticket)
             if not transcript.text.strip():
-                raise MediaRejectedError(
-                    "no speech was detected in the audio", code="no_speech_detected"
+                raise NoSpeechError(
+                    "no speech was detected in the audio",
+                    provider=transcript.provider,
+                    model=transcript.model,
                 )
             return transcript
         if all(kind == "auth" for kind in failures):

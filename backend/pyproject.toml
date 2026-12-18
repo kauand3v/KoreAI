@@ -18,7 +18,9 @@ dependencies = [
     "pydantic>=2.7",
     "pydantic-settings>=2.4",
     "pypdf>=7.1.1",  # parses untrusted PDFs: keep above the latest DoS fixes
+    "python-multipart>=0.0.31",  # parses untrusted uploads: keep above the 2026 DoS fixes
     "redis>=5.0",  # distributed cache (CACHE_BACKEND=redis)
+    "tinytag>=2.3",  # reads audio durations from file headers (VOICE_ENABLED)
     "uvicorn[standard]>=0.30",
 ]
 
