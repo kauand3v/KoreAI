@@ -21,6 +21,11 @@ file narrows that per tenant::
   widens them: an agent calls a tool only if both its grant and its run's
   tenant allow it. Other tools are refused by the tool executor and not
   shown to the model or the planner.
+- ``modalities`` (Phase 7): the kinds of media a tenant may send for
+  processing, among ``"audio"``, ``"image"`` and ``"document"``, or ``"*"``
+  (the default). Media features are also off for everyone until the
+  operator turns them on (``MULTIMODAL_ENABLED``); this narrows them per
+  tenant, for example ``"modalities": []`` to keep one tenant out.
 - ``default`` applies to tenants not listed and to runs without a tenant.
   When omitted it allows everything; set it to ``{"agents": [], "tools":
   []}`` to allow only the tenants listed.
@@ -46,6 +51,9 @@ from app.core.tenancy import validate_tenant_id
 ENV_PATH = "TENANT_PERMISSIONS_PATH"
 ALL: Literal["*"] = "*"
 
+#: Media modalities a tenant can be allowed (see :class:`app.multimodal.Modality`).
+ModalityName = Literal["audio", "image", "document"]
+
 
 def _matches(pattern: str, name: str) -> bool:
     # Same patterns as the tools file's grants: a tool name or "<connector>.*".
@@ -61,12 +69,16 @@ class TenantAllowance(BaseModel):
 
     agents: Literal["*"] | tuple[str, ...] = ALL
     tools: Literal["*"] | tuple[str, ...] = ALL
+    modalities: Literal["*"] | tuple[ModalityName, ...] = ALL
 
     def allows_agent(self, name: str) -> bool:
         return self.agents == ALL or name in self.agents
 
     def allows_tool(self, name: str) -> bool:
         return self.tools == ALL or any(_matches(pattern, name) for pattern in self.tools)
+
+    def allows_modality(self, modality: str) -> bool:
+        return self.modalities == ALL or modality in self.modalities
 
 
 class TenantPermissions(BaseModel):
@@ -92,6 +104,9 @@ class TenantPermissions(BaseModel):
 
     def allows_tool(self, tenant_id: str | None, tool: str) -> bool:
         return self.for_tenant(tenant_id).allows_tool(tool)
+
+    def allows_modality(self, tenant_id: str | None, modality: str) -> bool:
+        return self.for_tenant(tenant_id).allows_modality(modality)
 
     def validate_against(self, agents: Collection[str], tools: Collection[str] | None) -> None:
         """Fail on names that match nothing. ``tools`` is ``None`` when tools are off."""

@@ -101,6 +101,27 @@ a miss, and document search reports its own errors. Compose starts the backend
 once Redis has started, without waiting for it to be healthy, so a Redis outage
 never keeps the backend from starting or restarting.
 
+## Voice uploads (optional, Phase 7.1)
+
+With `MULTIMODAL_ENABLED=true` and `VOICE_ENABLED=true` in `production.env`
+(plus `STT_MODEL`, e.g. `openai/gpt-transcribe`; the OpenAI key file is
+reused), the backend accepts audio uploads at
+`POST /api/v1/audio/transcriptions`. See
+[multimodal.md](multimodal.md#voice-audio-upload-and-transcription-phase-71).
+The reverse proxy then needs, for that path only:
+
+- a request body limit just above `AUDIO_MAX_BYTES` (25 MB by default), for
+  example `client_max_body_size 26m;` in nginx or `request_body { max_size
+  26MB }` in Caddy; other paths keep the proxy's default;
+- a read timeout above the upload time plus `STT_TIMEOUT_SECONDS` (120 s by
+  default), for example `proxy_read_timeout 300s;`;
+- a client body timeout of its own (nginx `client_body_timeout`), on top of
+  the backend's `MEDIA_UPLOAD_TIMEOUT_SECONDS`.
+
+Uploaded audio stays in memory and in `MEDIA_TMP_DIR` (the `/tmp` `tmpfs` of
+the backend container) only while its request runs: nothing reaches the
+`/data` volume or its backups.
+
 ## Upgrading
 
 ```bash

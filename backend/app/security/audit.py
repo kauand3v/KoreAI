@@ -34,6 +34,17 @@ Recorded actions:
 ``document.deleted``       a document was deleted
 ``conversation.created``   a conversation was created
 ``conversation.deleted``   a conversation was deleted
+``consent.accepted``       a caller accepted a media processing notice
+                           (Phase 7; target: the notice version)
+``consent.revoked``        a caller withdrew consent for a modality
+``media.temp_swept``       leftover temporary media files were removed
+                           (actor ``system``; details: how many)
+``audio.transcribed``      an audio file went to the speech provider
+                           (Phase 7.1; success or failure; details: size,
+                           format, seconds, provider, model, error code;
+                           never the audio or the text)
+``audio.rejected``         an audio upload was refused before reaching the
+                           provider (details: the error code)
 =========================  ==================================================
 
 Recording never raises: if the database write fails, the event is still in
@@ -81,8 +92,8 @@ class AuditEvent(BaseModel):
     id: str = Field(default_factory=lambda: uuid.uuid4().hex)
     occurred_at: datetime = Field(default_factory=_now)
     tenant_id: str | None = None
-    #: ``key:<id>``, ``shared-key``, ``slack:<user id>``, ``agent:<name>``, ``cli``
-    #: or ``anonymous``.
+    #: ``key:<id>``, ``shared-key``, ``slack:<user id>``, ``agent:<name>``, ``cli``,
+    #: ``system`` (the backend itself) or ``anonymous``.
     actor: str
     action: str
     outcome: AuditOutcome = AuditOutcome.SUCCESS
