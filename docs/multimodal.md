@@ -7,13 +7,14 @@ stages, each behind its own approval:
 | --- | --- | --- |
 | 7.0 Foundation | Contracts, provider interfaces, validation, temporary storage, consent and usage records, lifecycle wiring | Implemented, off by default (`MULTIMODAL_ENABLED`) |
 | 7.1 Voice | Audio upload and transcription (REST, `multipart/form-data`) | Implemented, off by default (`VOICE_ENABLED`) |
-| Images | Image input and understanding | Planned |
+| 7.2a Image attachments | Upload, sanitisation and storage of images with retention (no model input yet) | Implemented, off by default (`ATTACHMENTS_ENABLED`) |
+| 7.2b Images for models | Images as model input (message parts, adapters, capabilities) | Planned |
 | Documents | Document ingestion and understanding | Planned |
 | Multimodal workflows | Agents, tools, memory and orchestration with media | Planned |
 
 Real-time voice, live audio streaming and voice conversations are out of
-scope. This page describes what Phases 7.0 and 7.1 provide and the rules
-every later stage follows.
+scope. This page describes what Phases 7.0, 7.1 and 7.2a provide and the
+rules every later stage follows.
 
 ## What Phase 7.0 is, and is not
 
@@ -44,6 +45,14 @@ Phase 7.1 adds these modules and the audio routes (see "Voice" below):
 | `duration.py` | Duration read from the audio file's headers |
 | `app/api/routes/audio.py` | `/api/v1/audio/*`: notice, consent, transcription, usage |
 
+Phase 7.2a adds:
+
+| Module | Responsibility |
+| --- | --- |
+| `images.py` | Decodes an uploaded image with the four allowed decoders only, checks its pixels, drops its metadata, reduces and re-encodes it |
+| `attachments.py` | `attachments` table, private image files under `ATTACHMENTS_DIR`, expiry and purge |
+| `app/api/routes/attachments.py` | `/api/v1/attachments`: upload, list, metadata, content, delete |
+
 A model of a provider without an adapter (anything but `openai/...` today)
 stops startup.
 
@@ -69,6 +78,14 @@ Media settings are read only when `MULTIMODAL_ENABLED=true`, which needs
 | `OPENAI_API_KEY` | Key for `openai/...` speech models (the chat models' key, reused) | none |
 | `OPENAI_STT_BASE_URL` (7.1) | Base URL of the OpenAI speech API, e.g. a regional domain for data residency | `OPENAI_BASE_URL` |
 | `MEDIA_UPLOAD_TIMEOUT_SECONDS` (7.1) | Time to receive an upload once it holds a processing slot (`408 upload_timeout` after) | `120` |
+| `ATTACHMENTS_ENABLED` (7.2a) | Mount the attachment routes; needs `MULTIMODAL_ENABLED` | `false` |
+| `IMAGE_MAX_BYTES` (7.2a) | Largest image upload, in bytes | `5000000` |
+| `IMAGE_MAX_PIXELS` (7.2a) | Most pixels an image may decode to (a JPEG is measured after decoding at a reduced scale) | `24000000` |
+| `IMAGE_MAX_SIDE` (7.2a) | Longest side of the stored image; larger images are reduced | `1568` |
+| `IMAGE_FORMATS` (7.2a) | Accepted image formats among `png`, `jpeg`, `webp`, `gif` | all four |
+| `ATTACHMENTS_DIR` (7.2a) | Absolute, private directory of the stored images | `attachments` next to `SQLITE_PATH` (`/data/attachments` in production) |
+| `ATTACHMENTS_RETENTION_DAYS` (7.2a) | Days an attachment is kept before it is deleted | `7` |
+| `ATTACHMENTS_MAX_PER_TENANT` (7.2a) | Attachments a tenant may keep at once (`409` beyond) | `1000` |
 | `AUDIO_NOTICE_EXTRA` (7.1) | Text added to the audio processing notice (e.g. the provider's retention terms in your contract); changing it changes the notice version | none |
 
 Speech models get their own circuit breakers with the chat models'
@@ -146,6 +163,11 @@ succeed later carry `Retry-After`.
 | `malformed_upload` | 422 | The multipart body cannot be read, or a field is missing, repeated or unknown |
 | `invalid_language` | 422 | The language hint is not an ISO 639 code |
 | `upload_timeout` | 408 | The upload did not arrive within `MEDIA_UPLOAD_TIMEOUT_SECONDS` |
+| `image_unreadable` | 422 | The image cannot be decoded |
+| `image_too_large` | 422 | The image has more pixels than `IMAGE_MAX_PIXELS` (or trips Pillow's decompression-bomb check) |
+| `attachment_not_found` | 404 | No such attachment for this tenant, or it expired |
+| `attachment_quota_exceeded` | 409 | The tenant keeps `ATTACHMENTS_MAX_PER_TENANT` attachments already |
+| `attachment_storage_unavailable` | 503 | Attachments cannot be written or read |
 | `media_too_large` | 413 | Larger than the size limit (checked from `Content-Length` before reading, and while reading) |
 | `unsupported_media_type` | 415 | Format not recognised or not accepted, or the declared type or extension disagrees with the content |
 | `duration_unreadable` / `duration_too_short` / `duration_too_long` | 422 | Duration unknown or outside the limits (unknown durations are refused, not guessed) |
@@ -214,14 +236,18 @@ Recording never raises.
 ## Governance
 
 - **Authentication and roles.** The audio routes reuse the existing
-  authentication and roles: no new permission (see "Voice" below).
+  authentication and roles: no new permission (see "Voice" below). Image
+  attachments add two permissions: `attachments:read` (viewer and up) and
+  `attachments:write` (member and up).
 - **Tenant permissions.** The tenant permissions file
   (`TENANT_PERMISSIONS_PATH`) accepts `"modalities"` per tenant, among
   `"audio"`, `"image"` and `"document"`, or `"*"` (the default). An empty
   list keeps a tenant out of media processing; unknown values stop the
   backend at startup.
 - **Audit.** New actions: `consent.accepted`, `consent.revoked`,
-  `media.temp_swept` (7.0), `audio.transcribed`, `audio.rejected` (7.1).
+  `media.temp_swept` (7.0), `audio.transcribed`, `audio.rejected` (7.1),
+  `attachment.uploaded`, `attachment.rejected`, `attachment.deleted`,
+  `attachment.expired` (7.2a).
   Events never contain media, file names or transcribed text.
 - **Isolation.** Consent and usage are per tenant; workspaces are per
   request and private.
@@ -399,6 +425,119 @@ Phase 7.1 adds two Python packages: `python-multipart` (Apache-2.0, at
 least 0.0.31, which fixes the 2026 denial-of-service advisories) for the
 multipart parser, and `tinytag` (MIT, pure Python) to read durations.
 
+## Image attachments (Phase 7.2a)
+
+Phase 7.2a stores images that a later stage (7.2b) will let runs send to
+models. Nothing in 7.2a sends an image anywhere: no provider, no consent
+notice and no usage cost are involved yet.
+
+### Enabling it
+
+```
+RUNS_API_ENABLED=true
+MULTIMODAL_ENABLED=true
+ATTACHMENTS_ENABLED=true
+```
+
+With `ATTACHMENTS_ENABLED=false` (the default) the routes do not exist, no
+directory is created and the OpenAPI document is unchanged. Turning it off
+later leaves stored images and rows in place until they are deleted (no
+purge runs while it is off).
+
+### Endpoints
+
+| Method and path | Permission (roles) | Purpose |
+| --- | --- | --- |
+| `POST /api/v1/attachments` | `attachments:write` (member and up) | Upload one image as `multipart/form-data` in `file`; `201` with its metadata |
+| `GET /api/v1/attachments` | `attachments:read` (viewer and up) | The tenant's attachments, newest first (`?limit=`, at most 200) |
+| `GET /api/v1/attachments/{id}` | `attachments:read` | One attachment's metadata |
+| `GET /api/v1/attachments/{id}/content` | `attachments:read` | The stored (sanitised) image |
+| `DELETE /api/v1/attachments/{id}` | `attachments:write` | Delete it now (`204`) |
+
+```
+curl -X POST https://koreai.example/api/v1/attachments \
+  -H "Authorization: Bearer $KOREAI_KEY" -F file=@photo.jpg
+```
+
+```json
+{
+  "id": "6f1c2b0e9a8d4c7b8e5f3a2d1c0b9a87",
+  "kind": "image",
+  "filename": "photo.jpg",
+  "format": "jpeg",
+  "mime_type": "image/jpeg",
+  "size_bytes": 284311,
+  "width": 1568,
+  "height": 1176,
+  "sha256": "9b1f...",
+  "created_at": "2026-12-18T12:00:00Z",
+  "expires_at": "2026-12-25T12:00:00Z"
+}
+```
+
+An attachment of another tenant, an expired one and a malformed id all
+answer `404 attachment_not_found`, the same as one that never existed.
+Uploading is refused for a tenant whose `modalities` do not include
+`image` (`403`); reading and deleting stay possible.
+
+### What happens to an upload
+
+1. Authentication, role, tenant; admission (not shutting down, tenant may
+   use `image`, a processing slot is free).
+2. The body is parsed in memory with the same bounded parser as audio:
+   `IMAGE_MAX_BYTES` (5 MB) for the file, `MEDIA_UPLOAD_TIMEOUT_SECONDS`
+   to receive it, one file in `file` and nothing else.
+3. The quota is checked (`ATTACHMENTS_MAX_PER_TENANT` live attachments).
+4. The format comes from the content's signature; the declared type and
+   extension must agree (`415`).
+5. Pillow opens it with only the matching decoder (PNG, JPEG, WebP or GIF),
+   so a crafted file cannot reach any other decoder (EPS, TIFF, PSD...).
+   A JPEG far larger than needed is decoded at 1/2, 1/4 or 1/8 scale. More
+   than `IMAGE_MAX_PIXELS` pixels, or Pillow's own decompression-bomb
+   warning, is refused (`image_too_large`) before the pixels are decoded.
+6. Only the first frame is kept; the EXIF orientation is applied; every
+   piece of metadata is dropped (EXIF and GPS, XMP, ICC profile, comments,
+   PNG text); the longest side is reduced to `IMAGE_MAX_SIDE` (1,568 px).
+7. The pixels are encoded again: JPEG (quality 90) for JPEG and opaque
+   WebP sources, PNG otherwise. The upload itself is never written
+   anywhere.
+8. The new image is written to `ATTACHMENTS_DIR/<tenant>/<id>` (`0600`,
+   in a `0700` tenant directory, under a temporary name then renamed; no
+   link is followed), then its row is added.
+
+Decoding runs in a worker thread. The client's file name is kept only for
+display (last path component, control characters removed, at most 255
+characters); it is never used as a path and never written to the audit log.
+
+### Retention and deletion
+
+- Each attachment expires `ATTACHMENTS_RETENTION_DAYS` (7) after upload.
+  Expired attachments disappear from every read at once.
+- A purge runs at startup and then every hour: it deletes expired rows and
+  their files, and removes files under tenant directories that have no row
+  and are older than an hour (an upload interrupted between its two
+  writes, or a deletion whose file removal failed). It is audited as
+  `attachment.expired` (actor `system`, with the count).
+- `DELETE /api/v1/attachments/{id}` deletes the row at once and then the
+  file (the purge retries a file that could not be removed).
+- The SQLite backup (`python -m app.core.backup`) holds attachment rows
+  (metadata), not images. A snapshot of the whole `/data` volume does hold
+  the images: keep such snapshots no longer than the retention you promise.
+- Cascading deletion with conversations and runs comes with 7.2b, when
+  attachments are first linked to them.
+
+### Served images
+
+`GET .../content` answers the stored image with `X-Content-Type-Options:
+nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`,
+`Cache-Control: private, no-store` and an `inline` disposition named after
+the id, never the client's file name.
+
+### Dependencies
+
+Phase 7.2a adds `pillow` (MIT-CMU), at least 13.0.0, the release that fixes
+the 2026 security advisories.
+
 ## Data kept, and for how long
 
 | Data | Where | How long |
@@ -406,6 +545,9 @@ multipart parser, and `tinytag` (MIT, pure Python) to read durations.
 | Uploaded media | Process memory while it is received, then the temporary workspace (`MEDIA_TMP_DIR`) | Until its request ends; at most `MEDIA_TMP_MAX_AGE_SECONDS` after a crash |
 | Transcribed text | The HTTP response only | Not kept: not in the database, logs, traces, caches or runs |
 | Audio and text at the provider | The provider (OpenAI for `openai/...`) | The provider's terms for its transcription endpoint (see the processing notice); deleting the local copy does not delete them |
+| Uploaded image, as sent | Process memory while it is received and decoded | Until its request ends: never written anywhere |
+| Image attachment (sanitised copy) | `ATTACHMENTS_DIR/<tenant>/<id>` (`/data` volume in production) | `ATTACHMENTS_RETENTION_DAYS` (7), or until deleted; purged hourly |
+| Attachment metadata (display name, sizes, SHA-256, uploader, dates) | `attachments` (SQLite) | Same as the image |
 | Consent | `media_consents` (SQLite) | Until revoked |
 | Usage | `media_usage` (SQLite): tenant, provider, model, seconds, bytes, cost | Kept, like the token ledger |
 | Audit events | `audit_events` (SQLite, append-only): metadata only | Kept |

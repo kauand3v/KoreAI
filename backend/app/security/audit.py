@@ -45,6 +45,13 @@ Recorded actions:
                            never the audio or the text)
 ``audio.rejected``         an audio upload was refused before reaching the
                            provider (details: the error code)
+``attachment.uploaded``    an image attachment was stored (Phase 7.2a;
+                           target: the attachment; details: formats, sizes
+                           and dimensions, never the image or its name)
+``attachment.rejected``    an image upload was refused (details: the code)
+``attachment.deleted``     an attachment was deleted by a caller
+``attachment.expired``     expired attachments and stray files were purged
+                           (actor ``system``; details: how many)
 =========================  ==================================================
 
 Recording never raises: if the database write fails, the event is still in

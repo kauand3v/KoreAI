@@ -106,6 +106,11 @@ class Settings(BaseSettings):
     # speech model (STT_MODEL).
     voice_enabled: bool = False
 
+    # Phase 7.2a. ATTACHMENTS_ENABLED: image attachments under
+    # /api/v1/attachments (app.api.routes.attachments): upload, sanitise,
+    # keep for ATTACHMENTS_RETENTION_DAYS. Needs MULTIMODAL_ENABLED.
+    attachments_enabled: bool = False
+
     @classmethod
     def settings_customise_sources(
         cls,
@@ -170,6 +175,8 @@ class Settings(BaseSettings):
                 )
         if self.voice_enabled and not self.multimodal_enabled:
             raise ValueError("VOICE_ENABLED requires MULTIMODAL_ENABLED")
+        if self.attachments_enabled and not self.multimodal_enabled:
+            raise ValueError("ATTACHMENTS_ENABLED requires MULTIMODAL_ENABLED")
         return self
 
 

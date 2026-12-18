@@ -38,6 +38,13 @@ code                               status  meaning
 ``media_storage_unavailable``      503     temporary media storage cannot be used
 ``provider_timeout``               504     the provider did not answer in time
 ``upload_timeout``                 408     the upload did not arrive in time
+``image_unreadable``               422     the image cannot be decoded
+``image_too_large``                422     the image has more pixels than allowed
+``attachment_not_found``           404     no such attachment for this tenant (or
+                                           expired)
+``attachment_quota_exceeded``      409     the tenant keeps the most attachments
+                                           allowed
+``attachment_storage_unavailable`` 503     attachments cannot be written or read
 ``client_disconnected``            499     the client left before the answer (logged
                                            only: nobody receives it)
 =================================  ======  ===========================================

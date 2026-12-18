@@ -122,7 +122,21 @@ Uploaded audio stays in memory and in `MEDIA_TMP_DIR` (the `/tmp` `tmpfs` of
 the backend container) only while its request runs: nothing reaches the
 `/data` volume or its backups.
 
-## Upgrading
+## Image attachments (optional, Phase 7.2a)
+
+With `MULTIMODAL_ENABLED=true` and `ATTACHMENTS_ENABLED=true`, uploaded
+images are kept, sanitised, under `/data/attachments` (next to
+`SQLITE_PATH`) for `ATTACHMENTS_RETENTION_DAYS` (7 by default) and purged
+hourly. See [multimodal.md](multimodal.md#image-attachments-phase-72a).
+
+- Let the proxy pass bodies a little above `IMAGE_MAX_BYTES` (5 MB by
+  default) to `POST /api/v1/attachments`.
+- The SQLite backup does not contain the images, only their metadata. A
+  snapshot of the whole `backend_data` volume does: keep such snapshots no
+  longer than the attachment retention you promise.
+- Plan disk space for up to `ATTACHMENTS_MAX_PER_TENANT` images per tenant
+  (a stored image is usually a few hundred KB).
+
 
 ```bash
 docker compose -f docker-compose.prod.yml exec backend \
